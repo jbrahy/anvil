@@ -98,7 +98,10 @@ is made by tmpfiles and stays while the helper restarts, which anvil's sandbox n
 
 ## Watch it
 
+A monitor needs all three: that the service runs, what `status` says, and the log.
+
 ```bash
+systemctl is-active --quiet anvil-pay
 sudo -u anvil-pay anvil-pay status /etc/anvil-pay/anvil-pay.toml
 ```
 
@@ -116,8 +119,17 @@ It exits 1 when you should act: low gas, a `STUCK` line (new payments wait), a g
 cannot learn (providers), or a config, key or journal it cannot read. It changes nothing, so a
 monitor can run it beside the helper. "Today" is the UTC day.
 
-**`status` cannot see a helper that has stopped taking payments on a fault** (a full disk, say).
-Watch the log for that too. This prints nothing when all is well:
+**`status` does not look whether the helper runs.** With a funded wallet, one that is stopped,
+refused to start or was given up by systemd still gets exit 0: that is what `is-active` is for.
+
+**Nor can it see a helper that has stopped taking payments on a fault** (a full disk, say). That is
+logged once, so search everything since the current start. Nothing printed is good:
+
+```bash
+sudo journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value anvil-pay)" | grep -E 'ERROR .*restart'
+```
+
+The other lines that need you are marked `ERROR` too:
 
 ```bash
 sudo journalctl -u anvil-pay --since -10min | grep ' ERROR '
@@ -133,13 +145,14 @@ The amount is in the token's smallest unit (10000 is 0.01 USDC).
 | `ERROR the journal could not be written, restart` or `ERROR a fault in writing the journal` | No new payment is taken. Check the disk (`df -h /var/lib/anvil-pay`), then `sudo systemctl restart anvil-pay` |
 | `ERROR the follow-up stopped on a fault` | Restart it. Keep the log and report it |
 | `ERROR the providers name another chain or token` | New payments are refused until they agree. Check the named provider |
-| `ERROR ... another program uses this key` or `ERROR another program used the key` | Find and stop it, or [move to a new key](#move-to-a-new-key) |
+| `ERROR ... another program uses this key` or `ERROR another program used the key` | Find and stop it, or [move to a new key](#move-to-a-new-key) (if the helper no longer starts, steps 2 and 3 only) |
 | `ERROR transaction number N of the gas wallet is used and the providers know none of ours` | Look up the named authorization and hashes on the chain before refunding or asking the customer to pay again |
 | `ERROR the number of payer ... has been used and none of its transactions is known` | Another program uses the key, or both providers are behind |
 | `ERROR transaction number N of the gas wallet is missing from the chain` | The helper sends it again by itself. If it repeats for many minutes, check the providers |
 | `ERROR a payment recorded as not made was collected after all` | The customer paid and got no page: [refund](#refunds) |
 | `ERROR a payment is gone from the chain` | The page was served and the money did not arrive |
 | `ERROR a transaction of payer ... succeeded without the payment` | Open the named transaction on the explorer |
+| `ERROR a connection cannot be accepted` | Often too many open files. If it stays, restart and keep the log |
 | `WARN low gas` | Fund the wallet |
 | `WARN new payments are refused since unix time T: transaction number N ... is not mined` | The helper raises the fee or cancels by itself. `new payments are taken again` follows |
 | `WARN no fee within the limit frees the number` | Fees are above `max_fee_per_payment_eth`. Wait, or raise it and restart |
@@ -217,7 +230,9 @@ After 60 tries systemd gives up: fix the cause, then
 Providers that do not answer do not stop it: it listens, refuses payments and tries again.
 
 **The wallet is ahead of the journal** means another program sent with this key, or a line of the
-journal was lost. Stop the other program and [move to a new key](#move-to-a-new-key).
+journal was lost. Stop the other program, then do steps 2 and 3 of
+[Move to a new key](#move-to-a-new-key) (step 1 cannot work while the helper does not start) and
+check on the chain the payments the old record leaves open.
 
 ## Move to a new key
 
@@ -232,11 +247,13 @@ The journal belongs to one wallet, so a new key starts a new, empty record. Keep
 
    If it does not say `open payments: 0`, start it again, wait, and repeat.
 
-2. Set the old key and record aside, and make a new key:
+2. Set the old key and record aside, and make a new key. Use today's date in both names, and
+   check first that neither exists, or an earlier backup is written over:
 
    ```bash
-   sudo mv /etc/anvil-pay/gas.key /etc/anvil-pay/gas.key.old
-   sudo mv /var/lib/anvil-pay /var/lib/anvil-pay.old-key
+   sudo ls -d /etc/anvil-pay/gas.key.2027-01-31 /var/lib/anvil-pay.2027-01-31   # both: No such file
+   sudo mv /etc/anvil-pay/gas.key /etc/anvil-pay/gas.key.2027-01-31
+   sudo mv /var/lib/anvil-pay /var/lib/anvil-pay.2027-01-31
    sudo anvil-pay new-key /etc/anvil-pay/gas.key
    sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key
    ```
@@ -335,6 +352,6 @@ A half line left by a crash is dropped by itself and does not cause this.
     `sudo rm -r /var/lib/anvil-pay.trial`
 
 When the line cannot be cut, the last resort is the owner's decision: keep the old directory as it
-is, wait 24 hours, and [move to a new key](#move-to-a-new-key). The token itself refuses to collect
+is, wait 24 hours, and do steps 2 and 3 of [Move to a new key](#move-to-a-new-key). The token itself refuses to collect
 one signed payment twice, but the record starts over, and a customer who paid and is still waiting
 for a page may be refused it, or pay a second time for it.

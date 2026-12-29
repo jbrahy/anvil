@@ -1,5 +1,5 @@
 # anvil-pay, the payment helper beside anvil. Install as /etc/systemd/system/anvil-pay.service,
-# with anvil-pay.tmpfiles.conf beside it; see docs/anvil-pay.md.
+# and anvil-pay.tmpfiles.conf as /etc/tmpfiles.d/anvil-pay.conf; see docs/anvil-pay.md.
 
 [Unit]
 Description=anvil-pay, x402 payments for anvil
