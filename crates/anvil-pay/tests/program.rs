@@ -7,7 +7,7 @@ mod common {
     pub mod wallet;
 }
 
-use anvil_pay::engine::reason::NOTHING_SIGNED;
+use anvil_pay::engine::reason::{self, NOTHING_SIGNED};
 use anvil_pay::eth::{Address, Authorization, PayerSignature};
 use anvil_x402::{OfferSettings, PaymentRequirements, offer};
 use common::chain::{CHAIN_ID, Payer, SHOP, StandIn, TOKEN, hex, keccak, now};
@@ -417,10 +417,93 @@ async fn another_user_is_refused() {
         "helper_unavailable",
     );
     helper.says("refused a caller").await;
+    for _ in 0..5 {
+        verify(&shop.socket(), &payment).await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    let lines = helper.log().matches("refused a caller").count();
+    assert_eq!(lines, 1, "{}", helper.log());
     assert_eq!(
         (shop.asked("eth_sendRawTransaction"), shop.lines("signed")),
         (0, 0)
     );
+}
+
+/// Regression caught [money]: a `client_user` changed under a payment already collected, and
+/// its anvil told that nothing was signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strangers_settle_of_a_held_payment_says_pending() {
+    let shop = shop().await;
+    let first = shop.started(&[]).await;
+    shop.stand.mine_every(Duration::from_millis(200));
+    let payment = pay(&shop.payer, 1);
+    paid(&settle(&shop.socket(), &payment).await);
+    first.kill();
+    let other = if me().uid.is_root() { "nobody" } else { "root" };
+    shop.configure(other);
+    let _helper = shop.started(&[]).await;
+    let held = settle(&shop.socket(), &payment).await;
+    assert_eq!(held["errorReason"], "settlement_pending", "{held}");
+    // No transaction: a stranger learns none from the helper.
+    assert_eq!(held["transaction"], "", "{held}");
+    let new = settle(&shop.socket(), &pay(&shop.payer, 2)).await;
+    refused(&new, "helper_unavailable");
+}
+
+/// Regression caught [money]: a refusal of the server's own for a payment whose journal line
+/// is still being written, which is then sent.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_being_signed_is_not_called_unsigned() {
+    for busy in [false, true] {
+        let shop = shop().await;
+        let env = [
+            ("ANVIL_PAY_TEST_SLOW_WRITE", "10000"),
+            ("ANVIL_PAY_TEST_CHECK_MS", "200"),
+        ];
+        let helper = shop.started(&env).await;
+        let payment = pay(&shop.payer, 1);
+        let _first = start(&shop.socket(), &payment);
+        let by = Instant::now() + Duration::from_secs(20);
+        while verify(&shop.socket(), &payment).await["invalidReason"] != reason::ALREADY_USED {
+            assert!(Instant::now() < by, "never signed");
+            sleep(Duration::from_millis(20)).await;
+        }
+        let mut again = Vec::new();
+        if busy {
+            again.extend((0..63).map(|_| start(&shop.socket(), &payment)));
+            sleep(Duration::from_millis(700)).await;
+            refused(&settle(&shop.socket(), &pay(&shop.payer, 2)).await, "busy");
+        } else {
+            for provider in 0..2 {
+                shop.stand
+                    .fault(provider, |f| f.say("eth_chainId", json!("0x1")));
+            }
+            helper.says("ERROR the providers name another chain").await;
+        }
+        let held = settle(&shop.socket(), &payment).await;
+        assert_eq!(held["errorReason"], "settlement_pending", "{busy}: {held}");
+        assert_eq!(held["transaction"].as_str().unwrap().len(), 66, "{held}");
+        assert_eq!(shop.lines("signed"), 0, "the line was written too soon");
+        shop.stand.heal();
+        until("sent", || shop.pool() == 1).await;
+    }
+}
+
+/// Regression caught: a body that is JSON and no object ending the call with no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_of_another_shape_is_answered() {
+    let shop = shop().await;
+    let _helper = shop.started(&[]).await;
+    let wrong_type = json!({"paymentPayload": 1, "paymentRequirements": required()}).to_string();
+    for body in ["[]", "\"x\"", "1", "null", &wrong_type] {
+        let answer = verify(&shop.socket(), body).await;
+        assert_eq!(
+            answer["invalidReason"], "invalid_payment",
+            "{body}: {answer}"
+        );
+        refused(&settle(&shop.socket(), body).await, "invalid_payment");
+    }
 }
 
 /// Regression caught: a payment collected for nobody, so that no anvil can ask for it again.
@@ -542,6 +625,25 @@ async fn a_full_helper_answers_busy_with_200() {
     for task in again {
         parsed(task.await.unwrap());
     }
+}
+
+/// Regression caught: a request head that came late counted as if it had just arrived, so
+/// that it is signed after anvil stopped waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_head_does_not_start_the_clock_again() {
+    let shop = shop().await;
+    let _helper = shop.started(&[]).await;
+    let mut stream = UnixStream::connect(shop.socket()).await.unwrap();
+    sleep(Duration::from_millis(2700)).await;
+    let request = settle_request(ANVIL, &pay(&shop.payer, 1));
+    stream.write_all(&request).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    let body = answer.split_once("\r\n\r\n").unwrap().1;
+    let answer: Value = serde_json::from_str(body).unwrap();
+    let why = answer["errorReason"].as_str().unwrap_or_default();
+    assert!(NOTHING_SIGNED.contains(&why), "{answer}");
+    assert_eq!(shop.lines("signed"), 0);
 }
 
 /// Regression caught: a settle whose body came late counted as if it had just arrived, so
@@ -678,7 +780,8 @@ async fn a_live_socket_is_not_taken() {
     fs::write(shop.path("c"), text.replace(&state("s"), &state("t"))).unwrap();
     let refused_for = async |why: &str| {
         let mut second = Helper::spawn(shop.command("run"));
-        assert_eq!(second.exit().await.code(), Some(78), "{}", second.log());
+        // What the socket is in the way of may pass: systemd is to try again.
+        assert_eq!(second.exit().await.code(), Some(1), "{}", second.log());
         assert!(second.log().contains(why), "{}", second.log());
     };
     refused_for("another program answers").await;
@@ -697,6 +800,71 @@ async fn a_live_socket_is_not_taken() {
     fs::set_permissions(shop.path("r"), shared).unwrap();
     refused_for("writable by group or others").await;
     assert!(!shop.socket().exists());
+}
+
+async fn stops(run: Command, code: i32, why: &str) {
+    let mut helper = Helper::spawn(run);
+    assert_eq!(helper.exit().await.code(), Some(code), "{}", helper.log());
+    assert!(helper.log().contains(why), "{}", helper.log());
+}
+
+/// Regression caught: a unit that is never started again after a fault that would have
+/// passed, or one started for ever over what only its owner can put right.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_exit_code_says_whether_a_restart_can_help() {
+    let shop = shop().await;
+    let first = shop.started(&[]).await;
+    // Another socket, so that the journal's lock is what stops it.
+    let text = fs::read_to_string(shop.path("c")).unwrap();
+    let socket = |name: &str| format!("socket = \"{}\"", shop.path(name).display());
+    let elsewhere = text.replace(&socket("r/p"), &socket("r/q"));
+    fs::write(shop.path("c"), &elsewhere).unwrap();
+    stops(shop.command("run"), 1, "another anvil-pay is using it").await;
+    first.kill();
+
+    #[cfg(debug_assertions)]
+    {
+        let mut run = shop.command("run");
+        run.env("ANVIL_PAY_TEST_PANIC", "1");
+        stops(run, 1, "as the test asks").await;
+    }
+
+    shop.configure("no-such-user-anywhere");
+    stops(shop.command("run"), 78, "no such user").await;
+    shop.configure(&me().name);
+
+    let journal = fs::read_dir(shop.path("s")).unwrap();
+    let journal = journal
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .unwrap();
+    let written = fs::read_to_string(&journal).unwrap();
+    fs::write(&journal, format!("not a line\n{written}")).unwrap();
+    stops(shop.command("run"), 78, "is damaged").await;
+    fs::remove_file(shop.path("c")).unwrap();
+    stops(shop.command("run"), 78, "cannot run").await;
+}
+
+/// Regression caught: a key or the config reached through a link into the one directory the
+/// confined helper may write in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_or_config_inside_state_dir_is_refused() {
+    let shop = shop().await;
+    fs::copy(shop.path("c"), shop.path("s/c")).unwrap();
+    let mut run = Command::new(BIN);
+    run.arg("run")
+        .arg(shop.path("s/c"))
+        .env("SSL_CERT_FILE", shop.path("a"))
+        .env_remove("SSL_CERT_DIR");
+    stops(run, 78, "the config file is inside state_dir").await;
+    fs::remove_file(shop.path("s/c")).unwrap();
+
+    std::os::unix::fs::symlink(shop.path("s"), shop.path("l")).unwrap();
+    fs::copy(shop.path("k"), shop.path("s/k")).unwrap();
+    let text = fs::read_to_string(shop.path("c")).unwrap();
+    let key = |name: &str| format!("key_file = \"{}\"", shop.path(name).display());
+    fs::write(shop.path("c"), text.replace(&key("k"), &key("l/k"))).unwrap();
+    stops(shop.command("run"), 78, "key_file is inside state_dir").await;
 }
 
 /// Regression caught: a stop that drops a settle half way, so that anvil does not learn
@@ -938,6 +1106,8 @@ mod kills {
             slow_sends(shop);
         }
         let call = start(&shop.socket(), payment);
+        // What the providers have before the step that is not to send.
+        let mut sent = Vec::new();
         match at {
             At::BeforeWrite(0) => {}
             At::BeforeSend(0) => until("written", || shop.lines("signed") == 1).await,
@@ -959,6 +1129,7 @@ mod kills {
             }
             Course::Replaced | Course::Cancelled => {
                 let first = pooled(shop);
+                sent = first.clone();
                 if matches!(at, At::BeforeSend(1)) {
                     slow_sends(shop);
                 }
@@ -976,9 +1147,14 @@ mod kills {
         }
         // What shows that the step was reached.
         match at {
-            At::BeforeWrite(_) | At::BeforeAnswer => {
+            At::BeforeWrite(n) => {
                 helper.says("anvil-pay: test stop").await;
+                // No line, no send: nothing at the first, and no replacement or cancel.
+                if n == 0 || course != Course::Plain {
+                    assert_eq!(pooled(shop), sent);
+                }
             }
+            At::BeforeAnswer => helper.says("anvil-pay: test stop").await,
             At::AfterAnswer => {
                 paid(&parsed(call.await.unwrap()));
                 helper.kill();

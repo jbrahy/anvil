@@ -12,9 +12,13 @@ fn say() {
     eprintln!("anvil-pay: test stop");
 }
 
+/// `ANVIL_PAY_TEST_SLOW_WRITE=ms`: every write of the journal takes that much longer.
 /// `ANVIL_PAY_TEST_STOP=write:N`: the journal's write number N is never made, and the
 /// thread that was to make it stays where it is.
-pub(crate) fn stop_at_write(journal: &mut Journal) {
+pub(crate) fn journal_faults(journal: &mut Journal) {
+    if let Some(Ok(ms)) = var("ANVIL_PAY_TEST_SLOW_WRITE").ok().map(|ms| ms.parse()) {
+        journal.sabotage(0, Sabotage::Slow(Duration::from_millis(ms)));
+    }
     let stop = var("ANVIL_PAY_TEST_STOP").unwrap_or_default();
     let Some(Ok(n)) = stop.strip_prefix("write:").map(str::parse) else {
         return;
@@ -26,6 +30,11 @@ pub(crate) fn stop_at_write(journal: &mut Journal) {
         }
     }));
     journal.sabotage(n, Sabotage::Panic);
+}
+
+/// `ANVIL_PAY_TEST_PANIC`: a start that hits a fault.
+pub(crate) fn panic_at_start() {
+    assert!(var("ANVIL_PAY_TEST_PANIC").is_err(), "as the test asks");
 }
 
 /// `ANVIL_PAY_TEST_STOP=answer`: a settle's answer is never sent.

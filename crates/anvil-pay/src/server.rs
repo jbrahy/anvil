@@ -2,14 +2,12 @@
 //!
 //! anvil reads any answer but a 200 as "may have been collected" and makes the customer
 //! wait, so every refusal of a well-formed call is a 200 with `success` or `isValid` false.
-//! A settle of a payment the journal holds goes to the engine whatever this file would
-//! refuse: a refusal of its own would name no transaction, as if none had been signed.
+//! A settle of a payment the engine holds, signed or being signed, goes to the engine
+//! whatever this file would refuse: a refusal of its own would say none had been signed.
 //! No body and no header of a caller is ever logged.
 
 use crate::engine::{Engine, reason};
-use crate::eth::{Address, unhex};
-use crate::journal;
-use crate::sender::now;
+use crate::eth::unhex;
 use anvil_x402::{
     MAX_IN_FLIGHT, PaymentPayload, PaymentRequirements, SETTLE_RESERVE, SettleResponse,
     VerifyResponse,
@@ -27,7 +25,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -48,6 +46,22 @@ const SEND_WITHIN: Duration = Duration::from_secs(5);
 const CONNECTION: Duration = Duration::from_secs(15);
 /// How long a stop waits for the calls that are running.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// A line that a caller or a fault can repeat is written once in this.
+const QUIET: Duration = Duration::from_secs(60);
+
+/// When such a line was last written.
+#[derive(Default)]
+struct Quiet(Option<Instant>);
+
+impl Quiet {
+    fn due(&mut self) -> bool {
+        let due = self.0.is_none_or(|last| last.elapsed() >= QUIET);
+        if due {
+            self.0 = Some(Instant::now());
+        }
+        due
+    }
+}
 
 /// What every call reads.
 pub(crate) struct Server {
@@ -55,7 +69,6 @@ pub(crate) struct Server {
     calls: Arc<Semaphore>,
     /// The only user served.
     client: u32,
-    state_dir: PathBuf,
     network: String,
     /// Whether the start is done. Until then verify says no; the engine does for settle.
     pub(crate) started: AtomicBool,
@@ -64,17 +77,11 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    pub(crate) fn new(
-        engine: Arc<Engine>,
-        state_dir: PathBuf,
-        chain_id: u64,
-        client: u32,
-    ) -> Server {
+    pub(crate) fn new(engine: Arc<Engine>, chain_id: u64, client: u32) -> Server {
         Server {
             engine,
             calls: Arc::new(Semaphore::new(MAX_CALLS)),
             client,
-            state_dir,
             network: format!("eip155:{chain_id}"),
             started: AtomicBool::new(false),
             wrong_chain: AtomicBool::new(false),
@@ -82,7 +89,7 @@ impl Server {
     }
 }
 
-/// Makes the socket, mode 660; its group is what the directory gives it. A socket nobody
+/// Makes the socket, mode 660 and of the helper's group (the unit chooses it). A socket nobody
 /// answers on is removed first. Before confinement: nothing may be removed after.
 pub(crate) fn bind(path: &Path) -> Result<UnixListener, String> {
     let at = |why: &dyn std::fmt::Display| format!("socket {}: {why}", path.display());
@@ -126,23 +133,34 @@ pub(crate) async fn serve<T>(
     let strangers = Arc::new(Semaphore::new(MAX_STRANGERS));
     let (stopping, stopped) = watch::channel(());
     let accept = async {
+        let (mut refused, mut failed) = (Quiet::default(), Quiet::default());
         loop {
             // At the limit nothing is accepted: a connection closed unanswered would be
             // read as "may have been collected".
             let Ok(mut place) = connections.clone().acquire_owned().await else {
                 return;
             };
-            let Ok((stream, _)) = listener.accept().await else {
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
                 // Out of file descriptors, say.
-                sleep(Duration::from_millis(100)).await;
-                continue;
+                Err(e) => {
+                    if failed.due() {
+                        eprintln!("anvil-pay: ERROR a connection cannot be accepted: {e}");
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             };
+            // anvil has been waiting since it connected, however late the head comes.
+            let arrived = Instant::now();
             let Ok(uid) = stream.peer_cred().map(|peer| peer.uid()) else {
                 continue;
             };
             let stranger = uid != server.client;
             if stranger {
-                eprintln!("anvil-pay: refused a caller of user {uid}");
+                if refused.due() {
+                    eprintln!("anvil-pay: refused a caller of user {uid}");
+                }
                 let Ok(other) = strangers.clone().try_acquire_owned() else {
                     continue;
                 };
@@ -151,10 +169,9 @@ pub(crate) async fn serve<T>(
             let (server, mut stopped) = (server.clone(), stopped.clone());
             tokio::spawn(async move {
                 let _place = place;
-                let until = Instant::now() + SEND_WITHIN;
                 let service = service_fn(move |request| {
                     let server = server.clone();
-                    async move { Ok::<_, Infallible>(call(server, request, stranger, until).await) }
+                    async move { Ok::<_, Infallible>(call(server, request, stranger, arrived).await) }
                 });
                 // No second call on a connection: an idle one closed under a settle would be
                 // read as "may have been collected".
@@ -219,15 +236,13 @@ fn json(body: serde_json::Result<Vec<u8>>) -> Response<Full<Bytes>> {
     response
 }
 
-/// One request. `until` is when all of it must be here.
+/// One request, of a connection made at `arrived`.
 async fn call(
     server: Arc<Server>,
     request: Request<Incoming>,
     stranger: bool,
-    until: Instant,
+    arrived: Instant,
 ) -> Response<Full<Bytes>> {
-    // The head is complete: from here anvil is waiting.
-    let arrived = Instant::now();
     let path = match request.uri().path() {
         "/verify" => Route::Verify,
         "/settle" => Route::Settle,
@@ -238,7 +253,7 @@ async fn call(
     }
     let instance = instance(&request);
     let body = Limited::new(request.into_body(), MAX_BODY).collect();
-    let body = match timeout_at(until, body).await {
+    let body = match timeout_at(arrived + SEND_WITHIN, body).await {
         Ok(Ok(body)) => body.to_bytes(),
         Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
             return empty(StatusCode::PAYLOAD_TOO_LARGE);
@@ -246,16 +261,30 @@ async fn call(
         Ok(Err(_)) => return empty(StatusCode::BAD_REQUEST),
         Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
     };
+    let parsed = serde_json::from_slice::<Value>(&body).ok().map(|mut body| {
+        // By `get_mut`: indexing what is no object panics.
+        let mut take = |name| body.get_mut(name).map(Value::take).unwrap_or_default();
+        (
+            serde_json::from_value::<PaymentPayload>(take("paymentPayload")),
+            serde_json::from_value::<PaymentRequirements>(take("paymentRequirements")),
+        )
+    });
     if stranger {
-        return server.no(path, reason::UNAVAILABLE);
+        // Of a payment that is held, nothing may say that it was not signed. No
+        // transaction is named: a stranger learns none here.
+        let held = path == Route::Settle
+            && matches!(&parsed, Some((Ok(payment), _)) if server.engine.holds(payment));
+        let why = if held {
+            reason::PENDING
+        } else {
+            reason::UNAVAILABLE
+        };
+        return server.no(path, why);
     }
-    let Ok(mut body) = serde_json::from_slice::<Value>(&body) else {
+    let Some(parsed) = parsed else {
         return empty(StatusCode::BAD_REQUEST);
     };
-    let payment = serde_json::from_value::<PaymentPayload>(body["paymentPayload"].take());
-    let required =
-        serde_json::from_value::<PaymentRequirements>(body["paymentRequirements"].take());
-    let (Ok(payment), Ok(required)) = (payment, required) else {
+    let (Ok(payment), Ok(required)) = parsed else {
         return server.no(path, reason::INVALID_PAYMENT);
     };
     match path {
@@ -344,13 +373,10 @@ impl Server {
         } else {
             None
         };
-        if let Some(why) = refusal {
-            match self.holds(&payment).await {
-                Some(true) => {}
-                Some(false) => return self.no(Route::Settle, why),
-                // Not known whether it was signed, so not said.
-                None => return self.no(Route::Settle, reason::PENDING),
-            }
+        if let Some(why) = refusal
+            && !self.engine.holds(&payment)
+        {
+            return self.no(Route::Settle, why);
         }
         let engine = self.engine.clone();
         // A task of its own: a caller that leaves neither frees the place while the engine
@@ -372,24 +398,6 @@ impl Server {
             }
             Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
         }
-    }
-
-    /// Whether the journal holds this authorization; `None` when it cannot be read.
-    async fn holds(&self, payment: &PaymentPayload) -> Option<bool> {
-        let field = |name: &str| payment.payload["authorization"][name].as_str();
-        let mut nonce = [0; 32];
-        let from = field("from").and_then(Address::parse);
-        let written = field("nonce").and_then(|n| n.strip_prefix("0x"));
-        let (Some(from), Some(written)) = (from, written) else {
-            return Some(false);
-        };
-        if !unhex(written.as_bytes(), &mut nonce) {
-            return Some(false);
-        }
-        let dir = self.state_dir.clone();
-        let read = tokio::task::spawn_blocking(move || journal::read(&dir, now()));
-        let journal = read.await.ok()?.ok()?;
-        Some(journal.is_some_and(|(_, _, state)| state.find(from, &nonce).is_some()))
     }
 }
 

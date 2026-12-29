@@ -30,6 +30,10 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout_at};
 
+/// Why a start failed, when a restart may cure it.
+pub(crate) const STOPPED_ON_FAULT: &str = "the start stopped on a fault";
+pub(crate) const IN_DOUBT: &str = "the state is in doubt";
+
 /// Within this a verify is answered: anvil waits 2 s.
 pub const VERIFY_BUDGET: Duration = Duration::from_millis(1800);
 /// Within this of a settle call's arrival a transaction is signed, or it never is.
@@ -180,7 +184,7 @@ impl Engine {
     /// takes, and this waits with them.
     pub async fn started(&self) -> Result<(), String> {
         let mut started = self.started.clone();
-        let stopped = || "the start stopped on a fault".to_owned();
+        let stopped = || STOPPED_ON_FAULT.to_owned();
         let done = started.wait_for(Option::is_some).await;
         done.map_or_else(
             |_| Err(stopped()),
@@ -295,6 +299,15 @@ impl Engine {
     #[doc(hidden)]
     pub fn waiting(&self, payer: Address) -> usize {
         self.inner.sender.waiting(payer)
+    }
+
+    /// Whether something was signed for this payment, or is being signed now: the journal
+    /// file does not have it until the write is done.
+    pub(crate) fn holds(&self, payment: &PaymentPayload) -> bool {
+        read(&payment.payload).is_some_and(|(auth, _)| {
+            let (book, _) = self.inner.sender.book();
+            book.holds(auth.from, &auth.nonce)
+        })
     }
 
     /// Collects the payment, at most once however often and by however many it is asked. A

@@ -385,6 +385,18 @@ pub struct Journal {
     broken: bool,
 }
 
+/// Whether what [`Journal::open`] said stays so however often it is asked: a damaged
+/// file, another wallet's or chain's, or a directory open to others. A lock that is held
+/// and a disk that fails may pass.
+pub(crate) fn lasting(why: &str) -> bool {
+    [DAMAGED, OF_ANOTHER, OWNER_ALONE]
+        .iter()
+        .any(|mark| why.contains(mark))
+}
+
+const OF_ANOTHER: &str = "it is of another ";
+const OWNER_ALONE: &str = "must be a directory of its owner alone";
+
 impl Journal {
     /// Locks `dir`, reads the newest file, cuts off a torn last line and syncs. All of this
     /// is done before the sandbox, which lets none of the locking or cutting happen.
@@ -398,7 +410,7 @@ impl Journal {
         let meta = fs::metadata(dir).map_err(|e| at(dir, e))?;
         if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
             return Err(format!(
-                "journal {}: must be a directory of its owner alone: chmod 700 it",
+                "journal {}: {OWNER_ALONE}: chmod 700 it",
                 dir.display()
             ));
         }
@@ -422,14 +434,14 @@ impl Journal {
             Some(loaded) => {
                 if loaded.wallet != wallet {
                     return Err(format!(
-                        "journal {}: it is of another wallet, {}",
+                        "journal {}: {OF_ANOTHER}wallet, {}",
                         dir.display(),
                         loaded.wallet
                     ));
                 }
                 if loaded.chain != chain {
                     return Err(format!(
-                        "journal {}: it is of another chain, {}",
+                        "journal {}: {OF_ANOTHER}chain, {}",
                         dir.display(),
                         loaded.chain
                     ));
@@ -1034,9 +1046,10 @@ mod tests {
         }
     }
 
-    /// Under the workspace's `target/`: nothing goes to the system's temporary directory.
+    /// Beside the test binary: the sources may be read-only, and nothing goes to the
+    /// system's temporary directory.
     fn dir() -> TempDir {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        let base = std::env::current_exe().unwrap().with_file_name("scratch");
         fs::create_dir_all(&base).unwrap();
         let dir = tempfile::Builder::new().tempdir_in(base).unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();

@@ -6,7 +6,7 @@
 //! bytes that are known to be on disk; watching goes on.
 
 use crate::chain::{ChainError, Receipt};
-use crate::engine::{ANSWER_BY, Inner, hex};
+use crate::engine::{ANSWER_BY, IN_DOUBT, Inner, hex};
 use crate::eth::Hash;
 use crate::journal::{End, Outcome, Payment, Sent};
 use crate::sender::{Sender, now};
@@ -210,7 +210,7 @@ impl Inner {
             }
         }
         let Some((open, ..)) = self.open() else {
-            return Err(Stop::Fatal("the state is in doubt".to_owned()));
+            return Err(Stop::Fatal(IN_DOUBT.to_owned()));
         };
         for payment in &open {
             match self.look(&payment.sent).await {

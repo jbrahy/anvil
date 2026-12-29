@@ -669,14 +669,14 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
 
     /// Regression caught: a job signed past its deadline, after its caller was told `busy`.
     /// Fresh fees and a free journal, so nothing else stands in the way.
     #[test]
     fn the_signing_step_signs_nothing_past_the_deadline() {
-        // Under the workspace's `target/`: nothing goes to the system's temporary directory.
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        // Beside the test binary: the sources may be read-only, and nothing goes to the
+        // system's temporary directory.
+        let base = std::env::current_exe().unwrap().with_file_name("scratch");
         fs::create_dir_all(&base).unwrap();
         let dir = tempfile::Builder::new().tempdir_in(base).unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
