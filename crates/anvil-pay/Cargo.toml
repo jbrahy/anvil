@@ -9,10 +9,14 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+anvil-x402 = { path = "../anvil-x402" }
 getrandom = "0.4.3"
 http = "1.5.0"
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
+rustls = "0.23.46"
+serde_json = "1.0.154"
 sha3 = "0.12.0"
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 toml = "1.2.2"
 zeroize = "1.9.2"
 
@@ -20,4 +24,10 @@ zeroize = "1.9.2"
 workspace = true
 
 [dev-dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+rcgen = "0.14.10"
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-rustls = "0.26.6"

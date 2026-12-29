@@ -14,11 +14,13 @@ anvil-policy = { path = "../crates/anvil-policy" }
 bytes = "1.12.2"
 anvil-h1 = { path = "../crates/anvil-h1" }
 anvil-message = { path = "../crates/anvil-message" }
+anvil-pay = { path = "../crates/anvil-pay" }
 anvil-peers = { path = "../crates/anvil-peers" }
 anvil-x402 = { path = "../crates/anvil-x402" }
 http = "1.5.0"
 httparse = "1.10.1"
 httpdate = "1.0.3"
+serde_json = "1.0.154"
 
 [workspace]
 
@@ -88,6 +90,13 @@ bench = false
 [[bin]]
 name = "peers_wire_decode"
 path = "fuzz_targets/peers_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_answer"
+path = "fuzz_targets/rpc_answer.rs"
 test = false
 doc = false
 bench = false

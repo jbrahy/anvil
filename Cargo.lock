@@ -264,11 +264,20 @@ dependencies = [
 name = "anvil-pay"
 version = "0.12.0"
 dependencies = [
+ "anvil-x402",
  "getrandom 0.4.3",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "k256",
+ "rcgen",
+ "rustls",
+ "serde_json",
  "sha3",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
  "toml",
  "zeroize",
 ]

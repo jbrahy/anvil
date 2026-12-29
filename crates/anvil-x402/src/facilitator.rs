@@ -425,7 +425,13 @@ impl tower_service::Service<Uri> for Connector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let (tls, timeout) = (self.tls.clone(), self.timeout);
         Box::pin(async move {
-            let host = uri.host().unwrap_or_default().to_owned();
+            // An IPv6 address is in brackets in a URL, and neither the certificate check nor
+            // the connect takes them.
+            let host = uri.host().unwrap_or_default();
+            let host = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned();
             let port = uri.port_u16().unwrap_or(443);
             let name = ServerName::try_from(host.clone())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
