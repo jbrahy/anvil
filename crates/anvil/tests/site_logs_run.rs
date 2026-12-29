@@ -1163,6 +1163,11 @@ fn assert_confined(pid: u32, seccomp: bool) -> usize {
     threads
 }
 
+/// A kernel newer than this build knows: only the rights it added are unrestricted.
+fn newer_kernel(line: &str) -> bool {
+    line.contains("leaves unrestricted: rights added after ABI")
+}
+
 /// A process confined with Landlock in enforce, and seccomp where the kernel offers it,
 /// writes each site's lines after the sandbox was applied, accepts a reload that changes
 /// nothing, refuses one once the directory was replaced, and drains its files at SIGTERM.
@@ -1204,7 +1209,7 @@ fn a_confined_run_logs_and_reloads() {
     assert!(
         !p.seen.iter().any(|l| {
             l.contains("Landlock skipped")
-                || l.contains("Landlock applied in part")
+                || (l.contains("Landlock applied in part") && !newer_kernel(l))
                 || l.contains("Landlock applied but unverified")
         }),
         "{:?}",
@@ -1377,7 +1382,7 @@ fn reopen_confined(root: bool) {
     assert!(
         !p.seen.iter().any(|l| {
             l.contains("Landlock skipped")
-                || l.contains("Landlock applied in part")
+                || (l.contains("Landlock applied in part") && !newer_kernel(l))
                 || l.contains("Landlock applied but unverified")
         }),
         "{:?}",
