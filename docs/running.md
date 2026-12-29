@@ -3142,9 +3142,8 @@ are not touched unless a shared table was added, removed or replaced.
   key changed on disk since anvil started; this process keeps what it read then, and the new files take
   effect after a restart (or a binary upgrade)`. The warning names settings, never a path. A tool that
   rewrites identical files also triggers it, and a replacement of the same length with the same
-  modification time is not noticed. One that is
-  missing or cannot be reached is not a change to report: the reload is refused, as `validate`
-  refuses it.
+  modification time is not noticed. One that is missing or cannot be reached is not a change to report:
+  the reload is refused, as `validate` refuses it.
 
 **Binary upgrade.** The peers listener is not handed over. The new process of a
 [binary upgrade](#binary-upgrade) binds its own on the same address and reads the three files fresh (so an
@@ -4501,8 +4500,9 @@ Changes an operator can notice after an upgrade, newest first.
   among them), are SECURITY entries: the import exits 1, writes the INCOMPLETE line and leaves
   that address closed. A list with SNI filters is a SECURITY approximation (exit 1), with the
   address open. Before, the file was not opened. Put the `crt-list` file beside
-  `haproxy.cfg`, name it by a relative path and import again. Check configs an earlier version imported from a
-  `crt-list` for a client certificate check that is missing.
+  `haproxy.cfg`, name it by a relative path and import again. Anvil does not verify client
+  certificates: if the list asked for that, a config an earlier version imported serves the
+  address without the check until you change it.
 - **`max_connections_per_ip` counts an IPv6 /64 as one address (0.12.1).** Clients that share a
   /64 now share the cap (256 unless set), and `::ffff:a.b.c.d` is counted with `a.b.c.d`. Raise
   the cap or list a proxy under `[trusted_proxies]` if many users arrive from one /64.
@@ -4513,7 +4513,7 @@ Changes an operator can notice after an upgrade, newest first.
   `/System/Volumes/Data`. On Linux a second name through a bind mount can be refused too. With a
   `static_files` root, a configured secret file behind a link that leads nowhere now refuses
   the config, even one anvil would not open (a relative path is looked up from the working
-  directory); a file that is only missing does not, and one anvil's user cannot reach is
+  directory); a file that is only missing is not refused by this check, and one anvil's user cannot reach is
   warned about. Every entry of a certificate directory is now looked at, where only the first
   4096 were. The `access_log` directory checks compare the same way. A config that loaded before
   can be refused: move the root or the file. A credentials link into your home directory refuses
