@@ -515,6 +515,14 @@ fn local_state_forms(resolved: Option<&Path>, trees: &[PathBuf]) -> Vec<PathBuf>
 /// "the directory <dir> ...". Only the log directory is judged by this; call it for the
 /// path as written and for the resolved one.
 pub fn log_dir_system_problem(dir: &Path) -> Option<String> {
+    // By name first, so the reason names the directory as the operator knows it: `/var/run`
+    // and `/run` are often one place.
+    system_problem(dir, |inner, outer| inner.starts_with(outer))
+        .or_else(|| system_problem(dir, within))
+}
+
+fn system_problem(dir: &Path, within: fn(&Path, &Path) -> bool) -> Option<String> {
+    let same = |a: &Path, b: &Path| within(a, b) && within(b, a);
     // `p` and, when it leads somewhere else than `/`, where it leads.
     let forms = |p: &Path| {
         let mut out = vec![p.to_path_buf()];
