@@ -419,10 +419,17 @@ async fn another_user_is_refused() {
     helper.says("refused a caller").await;
     for _ in 0..5 {
         verify(&shop.socket(), &payment).await;
+        settle(&shop.socket(), &payment).await;
     }
     sleep(Duration::from_millis(200)).await;
     let lines = helper.log().matches("refused a caller").count();
     assert_eq!(lines, 1, "{}", helper.log());
+    // Nor any other line for each of a stranger's calls.
+    assert!(
+        !helper.log().contains("anvil-pay: settle"),
+        "{}",
+        helper.log()
+    );
     assert_eq!(
         (shop.asked("eth_sendRawTransaction"), shop.lines("signed")),
         (0, 0)
@@ -828,6 +835,11 @@ async fn the_exit_code_says_whether_a_restart_can_help() {
         run.env("ANVIL_PAY_TEST_PANIC", "1");
         stops(run, 1, "as the test asks").await;
     }
+
+    // Not mounted yet, say.
+    fs::rename(shop.path("s"), shop.path("away")).unwrap();
+    stops(shop.command("run"), 1, "cannot run").await;
+    fs::rename(shop.path("away"), shop.path("s")).unwrap();
 
     shop.configure("no-such-user-anywhere");
     stops(shop.command("run"), 78, "no such user").await;

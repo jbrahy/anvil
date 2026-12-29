@@ -279,7 +279,11 @@ async fn call(
         } else {
             reason::UNAVAILABLE
         };
-        return server.no(path, why);
+        // Without a line of its own for each call: the one above is enough.
+        return match path {
+            Route::Verify => server.no(path, why),
+            Route::Settle => json(serde_json::to_vec(&server.unsigned(why))),
+        };
     }
     let Some(parsed) = parsed else {
         return empty(StatusCode::BAD_REQUEST);

@@ -67,7 +67,9 @@ fn open(path: &Path) -> Result<Opened, Cannot> {
     crate::hooks::panic_at_start();
     let config = Config::load(path).map_err(|problems| lasting(problems.join("; ")))?;
     let key = GasKey::read(&config.key_file).map_err(lasting)?;
-    confine::outside_state(&config, path).map_err(lasting)?;
+    if let Some(why) = confine::inside_state(&config, path).map_err(passing)? {
+        return Err(lasting(why));
+    }
     let roots = anvil_x402::system_roots();
     if roots.is_empty() {
         return Err(passing(
