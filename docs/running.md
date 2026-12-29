@@ -4478,6 +4478,38 @@ handoff, plus its shutdown). `firstaction` cannot see the old process.
 
 Changes an operator can notice after an upgrade, newest first.
 
+- **The client behind a list of proxies is found (0.12.1).** `set_real_ip` reads a repeated or
+  comma-separated header as one list and takes the rightmost address that is not in the trusted
+  list; see [Trusted proxies and client IPs](../README.md#trusted-proxies-and-client-ips). Before,
+  such a header left the proxy's address, so behind a proxy that appends, rate rules, address
+  rules, the upstream client share and the log now see the real client, and a limit sized for
+  the proxy's address is now per client. Check that each trusted list holds your proxies only:
+  a client at an address in it is skipped like a proxy. A header that names no address adds the
+  access log key `real_ip_unusable`. An imported `set-src` behaves this way too. A proxy that
+  appends must put the address it saw last. Where a trusted range is shared with other tenants
+  of the same provider, prefer a header the CDN overwrites, such as `CF-Connecting-IP`, over an
+  appended `X-Forwarded-For`.
+- **`anvil import haproxy` reads `crt-list` files (0.12.1).** A line with a client certificate
+  check or another option anvil does not reproduce, and a file it cannot read (an absolute path
+  among them), are SECURITY entries: the import exits 1, writes the INCOMPLETE line and leaves
+  that address closed. A list with SNI filters is a SECURITY approximation (exit 1), with the
+  address open. Before, the file was not opened. Put it beside `haproxy.cfg`, name it by
+  a relative path and import again. Check configs an earlier version imported from a
+  `crt-list` for a client certificate check that is missing.
+- **`max_connections_per_ip` counts an IPv6 /64 as one address (0.12.1).** Clients that share a
+  /64 now share the cap (256 unless set), and `::ffff:a.b.c.d` is counted with `a.b.c.d`. Raise
+  the cap or list a proxy under `[trusted_proxies]` if many users arrive from one /64.
+- **A static root may not expose where a linked secret file really is (0.12.1).** `validate`,
+  startup and reload now refuse a `static_files` root that is, holds or sits inside the
+  directory that a linked `[x402]` or DNS credentials file, or a linked part of the `[acme]`
+  store, leads to, and on macOS a root that reaches such a directory, or the system's, through
+  `/System/Volumes/Data`. On Linux a second name through a bind mount can be refused too. With a
+  `static_files` root, a configured secret file that is missing or a link to nothing now refuses
+  the config, even one anvil would not open (a relative path is looked up from the working
+  directory). Every entry of a certificate directory is now looked at, where only the first
+  4096 were. The `access_log` directory checks compare the same way. A config that loaded before
+  can be refused: move the root or the file. A credentials link into your home directory refuses
+  every root beneath it, as a credentials file written there already did.
 - **The IETF `Payment` scheme beside x402 (0.12.0).** Off unless `[x402]` has `payment_auth = true`;
   see [The `Payment` scheme](#the-payment-scheme). Without it, two changes: the access log line of a
   request that carried an x402 payment has a new key, `payment_protocol`, and `forward_auth` refuses
