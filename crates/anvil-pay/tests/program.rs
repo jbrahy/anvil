@@ -7,7 +7,7 @@ mod common {
     pub mod wallet;
 }
 
-use anvil_pay::engine::reason::{self, NOTHING_SIGNED};
+use anvil_pay::engine::reason::NOTHING_SIGNED;
 use anvil_pay::eth::{Address, Authorization, PayerSignature};
 use anvil_x402::{OfferSettings, PaymentRequirements, offer};
 use common::chain::{CHAIN_ID, Payer, SHOP, StandIn, TOKEN, hex, keccak, now};
@@ -472,7 +472,9 @@ async fn a_payment_being_signed_is_not_called_unsigned() {
         let payment = pay(&shop.payer, 1);
         let _first = start(&shop.socket(), &payment);
         let by = Instant::now() + Duration::from_secs(20);
-        while verify(&shop.socket(), &payment).await["invalidReason"] != reason::ALREADY_USED {
+        while verify(&shop.socket(), &payment).await["invalidReason"]
+            != anvil_pay::engine::reason::ALREADY_USED
+        {
             assert!(Instant::now() < by, "never signed");
             sleep(Duration::from_millis(20)).await;
         }
