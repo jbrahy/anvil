@@ -117,6 +117,7 @@ fn upgrade_headers_forwarded_when_flagged() {
         limited: None,
         ambiguous_path: false,
         real_ip_header: false,
+        real_ip_unusable: false,
         site: None,
         skip_log: false,
     };

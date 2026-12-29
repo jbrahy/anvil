@@ -1986,6 +1986,10 @@ impl Inner {
             .into_iter()
             .chain(anvil_policy::peers_warnings(&loaded.config))
             .chain(peers_files)
+            .chain(anvil_config::paths::static_root_warnings(
+                &loaded.config,
+                &loaded.config_path,
+            ))
             .collect();
         diagnostics.extend(warnings.iter().map(|w| format!("warning: {w}")));
         warn_aside(warnings);
