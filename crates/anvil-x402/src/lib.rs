@@ -11,7 +11,7 @@ mod types;
 pub use cdp::Jwt;
 pub use facilitator::{
     CONNECT_TIMEOUT, FacError, Facilitator, FacilitatorAuth, FacilitatorConfig, HttpError,
-    HttpsClient, MAX_FIELD_BYTES, MAX_IN_FLIGHT, MAX_RESPONSE_BYTES, SETTLE_RESERVE,
+    HttpsClient, InstanceId, MAX_FIELD_BYTES, MAX_IN_FLIGHT, MAX_RESPONSE_BYTES, SETTLE_RESERVE,
     SETTLE_TIMEOUT, VERIFY_TIMEOUT, system_roots,
 };
 pub use local::{

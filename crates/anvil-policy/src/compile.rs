@@ -675,14 +675,28 @@ impl Compiler<'_> {
                 ),
             );
         }
-        if !valid_https_url(&x.facilitator) {
-            self.err(
+        match anvil_config::paths::unix_socket(&x.facilitator) {
+            None if valid_https_url(&x.facilitator) => {}
+            None => self.err(
                 ctx,
                 format!(
                     "facilitator {:?} must be an https URL with a host and no credentials, query or fragment",
                     x.facilitator
                 ),
-            );
+            ),
+            Some(Err(why)) => self.err(
+                ctx,
+                format!("facilitator {:?}: the socket path after unix: {why}", x.facilitator),
+            ),
+            Some(Ok(socket)) => {
+                if x.auth != CfgAuth::None {
+                    let why = "a unix: facilitator takes auth = \"none\" only";
+                    self.err(ctx, why.to_string());
+                }
+                if let Some(why) = socket_dir_problem(socket, &self.loaded.config) {
+                    self.err(ctx, format!("facilitator {:?}: {why}", x.facilitator));
+                }
+            }
         }
         if !X402_SECONDS.contains(&x.max_timeout_seconds) {
             self.err(
@@ -2210,6 +2224,25 @@ fn acme_dns(a: &anvil_config::schema::Acme, msgs: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Why the directory of a payment helper's `socket` will not do.
+fn socket_dir_problem(socket: &Path, config: &Config) -> Option<String> {
+    let dir = socket.parent()?;
+    let own = "give the payment helper's socket a directory of its own, such as /run/anvil-pay";
+    if anvil_config::paths::is_shared_socket_dir(dir) {
+        let dir = dir.display();
+        return Some(format!(
+            "the socket's directory {dir} is a shared one: {own}"
+        ));
+    }
+    // anvil may remove and rename whatever is beneath its admin socket's directory.
+    let admin = config.global.admin_socket.as_deref()?.parent()?;
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    (dir.starts_with(admin) || real(dir).starts_with(real(admin))).then(|| {
+        let admin = admin.display();
+        format!("the socket is inside the admin_socket's directory {admin}: {own}")
+    })
 }
 
 fn valid_https_url(u: &str) -> bool {

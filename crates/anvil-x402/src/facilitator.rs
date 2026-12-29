@@ -1,4 +1,5 @@
-//! HTTPS client for an x402 facilitator: `POST /verify` and `POST /settle`.
+//! Client for an x402 facilitator: `POST /verify` and `POST /settle`, over https, or over the
+//! Unix socket of a payment helper on this host (`unix:/absolute/path`).
 //!
 //! Every call is bounded: a timeout, an in-flight cap that never waits, and a capped read of
 //! the response. Nothing in any error or `Debug` output includes a token, a key or a payload.
@@ -20,11 +21,12 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -59,7 +61,8 @@ impl fmt::Debug for FacilitatorAuth {
     }
 }
 
-/// Facilitator settings. `url` is the base, such as `https://host/path`.
+/// Facilitator settings. `url` is the base, such as `https://host/path`, or
+/// `unix:/absolute/path` for a payment helper's socket, which takes no `auth`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FacilitatorConfig {
     pub url: String,
@@ -204,10 +207,50 @@ impl HttpsClient {
     }
 }
 
+/// The id of one anvil process, which a payment helper binds each payment to: whoever holds
+/// it can have a page paid through this process answered again. So it goes to a helper's
+/// socket and nowhere else, and is never printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InstanceId([u8; 16]);
+
+impl InstanceId {
+    pub fn random() -> Result<InstanceId, String> {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|_| "no random bytes from the system".to_owned())?;
+        Ok(InstanceId(id))
+    }
+
+    /// The value of the `anvil-instance` header: 32 hex digits.
+    fn header(self) -> Option<HeaderValue> {
+        let text = format!("{:032x}", u128::from_be_bytes(self.0));
+        let mut value = HeaderValue::from_str(&text).ok()?;
+        value.set_sensitive(true);
+        Some(value)
+    }
+}
+
+impl fmt::Debug for InstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InstanceId { .. }")
+    }
+}
+
+/// Where the calls go, and what only that way carries.
+enum Transport {
+    Https {
+        /// Boxed, as the key is: a socket's path is small beside them.
+        https: Box<HttpsClient>,
+        base: String,
+        jwt: Option<Box<Jwt>>,
+    },
+    Unix {
+        socket: PathBuf,
+        instance: Option<HeaderValue>,
+    },
+}
+
 pub struct Facilitator {
-    https: HttpsClient,
-    base: String,
-    jwt: Option<Jwt>,
+    to: Transport,
     permits: Arc<Semaphore>,
     verify_timeout: Duration,
     settle_timeout: Duration,
@@ -220,7 +263,9 @@ impl fmt::Debug for Facilitator {
 }
 
 impl Facilitator {
-    /// `roots` is the set of trusted CAs, normally `system_roots()`. The URL must be https.
+    /// `roots` is the set of trusted CAs, normally `system_roots()`. The URL must be https,
+    /// or `unix:` and an absolute path, where `roots` and the timeouts of a TLS connect play
+    /// no part.
     /// The config is taken by value so the caller does not keep the credentials; the secret
     /// is zeroized on every exit, success or error.
     pub fn new(mut cfg: FacilitatorConfig, roots: RootCertStore) -> Result<Facilitator, String> {
@@ -232,6 +277,32 @@ impl Facilitator {
     }
 
     fn build(cfg: &mut FacilitatorConfig, roots: RootCertStore) -> Result<Facilitator, String> {
+        let to = match cfg.url.strip_prefix("unix:") {
+            Some(socket) => Self::unix(socket, &cfg.auth)?,
+            None => Self::https(cfg, roots)?,
+        };
+        Ok(Facilitator {
+            to,
+            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            verify_timeout: VERIFY_TIMEOUT,
+            settle_timeout: SETTLE_TIMEOUT,
+        })
+    }
+
+    fn unix(socket: &str, auth: &FacilitatorAuth) -> Result<Transport, String> {
+        if !Path::new(socket).is_absolute() {
+            return Err("facilitator unix: url must name an absolute path".to_owned());
+        }
+        if *auth != FacilitatorAuth::None {
+            return Err("a unix: facilitator takes no credentials".to_owned());
+        }
+        Ok(Transport::Unix {
+            socket: PathBuf::from(socket),
+            instance: None,
+        })
+    }
+
+    fn https(cfg: &mut FacilitatorConfig, roots: RootCertStore) -> Result<Transport, String> {
         let uri: Uri = cfg
             .url
             .parse()
@@ -244,17 +315,24 @@ impl Facilitator {
             FacilitatorAuth::Cdp { key_id, key_secret } => {
                 let jwt = Jwt::new(key_id, key_secret);
                 key_secret.zeroize();
-                Some(jwt?)
+                Some(Box::new(jwt?))
             }
         };
-        Ok(Facilitator {
-            https: HttpsClient::new(roots, CONNECT_TIMEOUT)?,
+        Ok(Transport::Https {
+            https: Box::new(HttpsClient::new(roots, CONNECT_TIMEOUT)?),
             base: cfg.url.trim_end_matches('/').to_owned(),
             jwt,
-            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-            verify_timeout: VERIFY_TIMEOUT,
-            settle_timeout: SETTLE_TIMEOUT,
         })
+    }
+
+    /// The `anvil-instance` header of every call to a `unix:` facilitator. An https one is
+    /// never given it.
+    #[must_use]
+    pub fn with_instance(mut self, id: InstanceId) -> Facilitator {
+        if let Transport::Unix { instance, .. } = &mut self.to {
+            *instance = id.header();
+        }
+        self
     }
 
     /// Shares `permits` as the in-flight cap, so clients rebuilt on a config reload count
@@ -276,7 +354,9 @@ impl Facilitator {
     /// Overrides the bound on each new connection's TCP connect plus TLS handshake.
     #[must_use]
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Facilitator {
-        self.https.set_connect_timeout(timeout);
+        if let Transport::Https { https, .. } = &mut self.to {
+            https.set_connect_timeout(timeout);
+        }
         self
     }
 
@@ -330,7 +410,6 @@ impl Facilitator {
         if is_verify && self.permits.available_permits() < SETTLE_RESERVE {
             return Err(FacError::Busy);
         }
-        let url = format!("{}{path}", self.base);
         // Forward the parsed Value, never the client's raw bytes. JSON allows duplicate keys,
         // and parsers differ on which one wins, so raw bytes could let anvil (replay key, time
         // window) and the facilitator read different authorizations. The Value's inner
@@ -342,32 +421,83 @@ impl Facilitator {
             "paymentRequirements": requirements,
         }))
         .map_err(|_| FacError::Bad)?;
-        let uri: Uri = url.parse().map_err(|_| FacError::Bad)?;
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        if let Some(jwt) = &self.jwt {
-            let token = jwt
-                .sign("POST", &uri, SystemTime::now())
-                .map_err(|_| FacError::Bad)?;
-            let mut value =
-                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| FacError::Bad)?;
-            value.set_sensitive(true);
-            headers.insert(AUTHORIZATION, value);
-        }
-        let bytes = self
-            .https
-            .post(uri, headers, body, timeout, MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|e| match e {
-                HttpError::Timeout => FacError::Timeout,
-                HttpError::Transport => FacError::Transport,
-                HttpError::Bad => FacError::Bad,
-            })?;
+        let answer = match &self.to {
+            Transport::Https { https, base, jwt } => {
+                let uri: Uri = format!("{base}{path}").parse().map_err(|_| FacError::Bad)?;
+                if let Some(jwt) = jwt {
+                    let token = jwt
+                        .sign("POST", &uri, SystemTime::now())
+                        .map_err(|_| FacError::Bad)?;
+                    let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+                        .map_err(|_| FacError::Bad)?;
+                    value.set_sensitive(true);
+                    headers.insert(AUTHORIZATION, value);
+                }
+                https
+                    .post(uri, headers, body, timeout, MAX_RESPONSE_BYTES)
+                    .await
+            }
+            Transport::Unix { socket, instance } => {
+                if let Some(instance) = instance {
+                    headers.insert("anvil-instance", instance.clone());
+                }
+                post_unix(socket, path, headers, body, timeout).await
+            }
+        };
+        let bytes = answer.map_err(|e| match e {
+            HttpError::Timeout => FacError::Timeout,
+            HttpError::Transport => FacError::Transport,
+            HttpError::Bad => FacError::Bad,
+        })?;
         serde_json::from_slice(&bytes).map_err(|_| FacError::Bad)
     }
+}
+
+/// One POST to a helper's socket, on a connection of its own, since the helper takes one call
+/// to a connection. The same bounds as [`HttpsClient::post`]: all within `timeout`, and a
+/// capped answer.
+async fn post_unix(
+    socket: &Path,
+    path: &str,
+    mut headers: HeaderMap,
+    body: Vec<u8>,
+    timeout: Duration,
+) -> Result<Vec<u8>, HttpError> {
+    headers.insert(http::header::HOST, HeaderValue::from_static("anvil-pay"));
+    let mut request = Request::new(Full::new(Bytes::from(body)));
+    *request.method_mut() = Method::POST;
+    *request.uri_mut() = path.parse().map_err(|_| HttpError::Bad)?;
+    *request.headers_mut() = headers;
+    let exchange = async {
+        let stream = UnixStream::connect(socket)
+            .await
+            .map_err(|_| HttpError::Transport)?;
+        let held = Held::new();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| HttpError::Transport)?;
+        // It ends with the answer, or when a timeout drops `sender`.
+        tokio::spawn(async move {
+            drop(connection.await);
+            drop(held);
+        });
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| HttpError::Transport)?;
+        if !response.status().is_success() {
+            return Err(HttpError::Bad);
+        }
+        read_capped(response.into_body(), MAX_RESPONSE_BYTES).await
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| HttpError::Timeout)?
 }
 
 /// Bounds a facilitator-supplied string before it reaches a header, a body or a log: more than

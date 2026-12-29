@@ -51,6 +51,8 @@ zeroize = "1.9.2"
 workspace = true
 
 [dev-dependencies]
+# The payment helper itself, for its reasons and for `tests/payment_helper_e2e.rs`.
+anvil-pay = { path = "../anvil-pay" }
 assert_cmd = "2.2.2"
 aws-lc-rs = "1.19.0"
 base64 = "0.22.1"

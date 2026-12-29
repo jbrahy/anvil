@@ -41,28 +41,6 @@ const SYSTEM_READ_WRITE: &[&str] = &["/dev/null"];
 /// present: systemd-resolved and systemd's user database (NSS modules), nscd.
 const SYSTEM_CONNECT: &[&str] = &["/run/systemd/resolve", "/run/systemd/userdb", "/run/nscd"];
 
-/// Directories never accepted as the admin socket's directory where the sandbox confines
-/// (with `$HOME`): shared ones, where the rights a socket directory gets (removing and
-/// renaming entries anywhere beneath it) would reach files that are not anvil's.
-const SHARED_SOCKET_DIRS: &[&str] = &[
-    "/", "/run", "/var/run", "/tmp", "/var/tmp", "/etc", "/root", "/home", "/var", "/opt", "/srv",
-    "/usr",
-];
-
-/// `SHARED_SOCKET_DIRS` and `$HOME`, resolved (those that exist), `/` always.
-fn shared_socket_dirs() -> Vec<PathBuf> {
-    let mut out = vec![PathBuf::from("/")];
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    for p in SHARED_SOCKET_DIRS.iter().map(PathBuf::from).chain(home) {
-        if p.is_absolute()
-            && let Ok(r) = std::fs::canonicalize(&p)
-        {
-            out.push(r);
-        }
-    }
-    out
-}
-
 /// Ok when every socket directory of `envelope` is dedicated: none of `shared`, and holding
 /// no other path of the envelope. Checked where the sandbox confines: the rights of a socket
 /// directory (removing, making and renaming entries) reach everything beneath it.
@@ -787,7 +765,7 @@ fn startup_plan(
         if let Some(why) = plan.broad_links.first() {
             return Err(io::Error::other(why.clone()));
         }
-        dedicated_socket_dirs(&plan.envelope, &shared_socket_dirs())?;
+        dedicated_socket_dirs(&plan.envelope, &anvil_config::paths::shared_socket_dirs())?;
     }
     Ok(plan)
 }
@@ -1446,6 +1424,7 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anvil_config::paths::{SHARED_SOCKET_DIRS, shared_socket_dirs};
 
     const ABI: SandboxSupport = SandboxSupport {
         landlock_abi: Some(10),

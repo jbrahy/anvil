@@ -1246,6 +1246,57 @@ mod tests {
         }
     }
 
+    /// Regression caught: a reason of the payment helper read the wrong way round: a refusal
+    /// that signed nothing kept as if money had moved, so a customer cannot try again; or one
+    /// that may have been collected taken for a refusal, and the customer asked to pay twice.
+    #[test]
+    fn every_reason_of_the_payment_helper() {
+        use anvil_pay::engine::reason::*;
+        let hash = format!("0x{}", "cd".repeat(32));
+        let kind = |reason: &str, transaction: &str| match ending(&Ok(answered(
+            false,
+            Some(reason),
+            transaction,
+        ))) {
+            End::Paid(_) => "paid",
+            End::Unresolved(_) => "unresolved",
+            End::NotSent => "not sent",
+        };
+        for reason in NOTHING_SIGNED {
+            assert_eq!(kind(reason, ""), "not sent", "{reason}");
+        }
+        // As the helper sends them: a failed transaction is always named, the others are not
+        // always.
+        for (reason, transaction) in [
+            (PENDING, ""),
+            (PENDING, &hash),
+            (NONCE_USED, ""),
+            (NONCE_USED, &hash),
+            (TRANSACTION_FAILED, &hash),
+        ] {
+            assert_eq!(kind(reason, transaction), "unresolved", "{reason}");
+        }
+        // Every reason there is, read from the helper's own list, so that a new one cannot be
+        // added without a line here. `already_used` is of verify alone: settle answers
+        // `NONCE_USED` in its place, so `ending` never meets it.
+        let engine = include_str!("../../anvil-pay/src/engine.rs");
+        let module = engine.split_once("pub mod reason {").map(|m| m.1);
+        let module = module.and_then(|m| m.split_once("\n}\n")).map(|m| m.0);
+        let written: std::collections::BTreeSet<&str> = module
+            .expect("the reasons")
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("pub const ")?
+                    .split_once(": &str = \"")
+            })
+            .filter_map(|(_, value)| value.strip_suffix("\";"))
+            .collect();
+        let listed = [PENDING, NONCE_USED, TRANSACTION_FAILED, ALREADY_USED];
+        let listed = NOTHING_SIGNED.into_iter().chain(listed).collect();
+        assert_eq!(written, listed);
+    }
+
     /// Regression caught: the line for a client that left carrying a facilitator's text, or
     /// written when nothing was collected.
     #[test]

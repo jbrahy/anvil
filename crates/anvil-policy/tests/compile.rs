@@ -1555,6 +1555,88 @@ fn x402_facilitator_url_with_query_or_fragment_rejected() {
     }
 }
 
+/// The errors of `[x402]` with this facilitator and these lines.
+fn x402_at(url: &str, lines: &str) -> Vec<String> {
+    let section = X402_OK.replace("https://facilitator.invalid", url);
+    match compile(&x402_src(&format!("{section}{lines}"), X402_RULE), FILES) {
+        Ok(p) => {
+            assert_eq!(p.x402().unwrap().facilitator, url);
+            Vec::new()
+        }
+        Err(e) => e.into_iter().map(|d| d.message).collect(),
+    }
+}
+
+#[test]
+fn x402_facilitator_may_be_a_unix_socket_of_its_own() {
+    for url in ["unix:/run/anvil-pay/pay.sock", "unix:/srv/pay/p"] {
+        assert_eq!(x402_at(url, ""), Vec::<String>::new(), "{url}");
+    }
+}
+
+/// Regression caught: a socket anvil cannot find, one that leads elsewhere than it reads, or
+/// one in a directory anybody can put a socket of their own in, which would then be sent
+/// every payment and believed.
+#[test]
+fn x402_unix_facilitator_paths_that_are_refused() {
+    let home = std::env::var("HOME").unwrap();
+    for url in [
+        "unix:",
+        "unix:pay.sock",
+        "unix:run/pay/s",
+        "unix:/run/pay/../s",
+        "unix:/run/pay/",
+        "unix:/run/pay/.",
+        "unix:/",
+        "unix:/pay.sock",
+        "unix:/tmp/pay.sock",
+        "unix://tmp/pay.sock",
+        "unix:/var/tmp/pay.sock",
+        "unix:/run/pay.sock",
+        "unix:/var/run/pay.sock",
+        "unix:/etc/pay.sock",
+        &format!("unix:{home}/pay.sock"),
+    ] {
+        let e = x402_at(url, "");
+        assert_eq!(e.len(), 1, "{url}: {e:?}");
+        assert!(e[0].contains("socket"), "{url}: {e:?}");
+    }
+}
+
+/// Regression caught: a key that signs for one web host set up for a socket, and a start
+/// that only then fails.
+#[test]
+fn x402_unix_facilitator_takes_no_auth() {
+    let e = x402_at(
+        "unix:/run/pay/s",
+        "auth = \"cdp\"\ncredentials_file = \"/x\"\n",
+    );
+    assert!(e.iter().any(|m| m.contains("auth = \"none\"")), "{e:?}");
+}
+
+/// Regression caught: the helper's socket beside the admin socket, where anvil may remove
+/// and rename whatever is there, and where every reload would then be refused.
+#[test]
+fn x402_unix_facilitator_beside_the_admin_socket_is_refused() {
+    let dir = tempfile::Builder::new()
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let dir = dir.path().display();
+    for socket in ["pay.sock", "pay/pay.sock"] {
+        let section = X402_OK.replace(
+            "https://facilitator.invalid",
+            &format!("unix:{dir}/{socket}"),
+        );
+        let src = format!(
+            "[global]\nadmin_socket = \"{dir}/admin.sock\"\n{}",
+            x402_src(&section, X402_RULE)
+        );
+        let e = errs(&src);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].message.contains("admin_socket"), "{e:?}");
+    }
+}
+
 #[test]
 fn x402_section_fields_validated_and_collected() {
     // Regression: skipping the address, network or URL check, or stopping at
