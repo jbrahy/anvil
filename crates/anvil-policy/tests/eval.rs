@@ -197,7 +197,126 @@ then = [{{ set_real_ip = "cloudflare" }}]
         .header("cf-connecting-ip", "1.2.3.4")
         .header("cf-connecting-ip", "5.6.7.8")
         .eval(&p, "https");
-    assert_eq!(d.client_ip, ip("173.245.48.5"));
+    assert_eq!(d.client_ip, ip("5.6.7.8"));
+}
+
+/// A listener that trusts `X-Forwarded-For` from two ranges of proxies.
+fn behind_proxies() -> Policy {
+    let src = format!(
+        r#"{BASE}
+[lists.cf]
+file = "cf"
+kind = "cidr"
+[trusted_proxies.front]
+list = "cf"
+header = "X-Forwarded-For"
+[[listeners]]
+name = "https"
+bind = ["0.0.0.0:443"]
+default_site = "sms"
+[[listeners.rules]]
+then = [{{ set_real_ip = "front" }}]
+"#
+    );
+    policy(
+        &src,
+        &[(
+            "cf",
+            &["192.0.2.0/24", "198.51.100.0/24", "2001:db8:1::/48"],
+        )],
+    )
+}
+
+/// The decision for a request from the trusted proxy `192.0.2.1` with these
+/// `X-Forwarded-For` lines.
+fn forwarded(p: &Policy, lines: &[&str]) -> Decision {
+    let mut r = req("a.example", "/").peer("192.0.2.1");
+    for l in lines {
+        r.headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(l.as_bytes()).unwrap(),
+        );
+    }
+    r.eval(p, "https")
+}
+
+/// Regression caught: a repeated or comma-separated header leaves the proxy's address,
+/// or an entry other than the last one the proxies did not write is taken.
+#[test]
+fn real_ip_is_the_rightmost_address_that_is_not_a_proxy() {
+    let p = behind_proxies();
+    for (lines, want) in [
+        (&["203.0.113.5"][..], "203.0.113.5"),
+        (&["203.0.113.9, 203.0.113.5"], "203.0.113.5"),
+        (&["203.0.113.9", "203.0.113.5"], "203.0.113.5"),
+        // Two proxies in a chain, in one value and in two lines.
+        (&["203.0.113.9, 203.0.113.5, 198.51.100.7"], "203.0.113.5"),
+        (&["203.0.113.9, 203.0.113.5", "198.51.100.7"], "203.0.113.5"),
+        // What is left of the client is never read.
+        (&["unknown, 203.0.113.5, 198.51.100.7"], "203.0.113.5"),
+        (&["\u{e9}, 203.0.113.5"], "203.0.113.5"),
+        (&["not an address", "203.0.113.5"], "203.0.113.5"),
+        // All of them proxies: the leftmost.
+        (&["198.51.100.9, 198.51.100.7"], "198.51.100.9"),
+        // IPv4 written as IPv6 is the IPv4 address, in the list and in the result.
+        (&["::ffff:203.0.113.5, ::ffff:198.51.100.7"], "203.0.113.5"),
+        (&["2001:db8:2::9 , 2001:db8:1::1"], "2001:db8:2::9"),
+    ] {
+        let d = forwarded(&p, lines);
+        assert_eq!(d.client_ip, want.parse::<IpAddr>().unwrap(), "{lines:?}");
+        assert!(d.real_ip_header && !d.real_ip_unusable, "{lines:?}");
+    }
+}
+
+/// Regression caught: a trusted proxy written `::ffff:a.b.c.d`, as a dual-stack listener
+/// sees it, is not trusted.
+#[test]
+fn a_mapped_peer_is_trusted_as_its_ipv4_address() {
+    let p = behind_proxies();
+    assert!(p.is_trusted_peer("::ffff:192.0.2.1".parse().unwrap()));
+    assert!(!p.is_trusted_peer("::ffff:203.0.113.1".parse().unwrap()));
+}
+
+/// Regression caught: reading that stops short of the client, at a proxy, looks in the
+/// log like a header read to its end.
+#[test]
+fn real_ip_stopped_after_a_proxy_is_marked() {
+    let p = behind_proxies();
+    for lines in [
+        &["203.0.113.5, unknown, 198.51.100.7"][..],
+        &["203.0.113.5, , 198.51.100.7"],
+        &["unknown", "198.51.100.7"],
+    ] {
+        let d = forwarded(&p, lines);
+        assert_eq!(d.client_ip, "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert!(d.real_ip_header && d.real_ip_unusable, "{lines:?}");
+    }
+}
+
+/// Regression caught: a header that names no address changes the client address, or
+/// looks in the log like a usable one or like none.
+#[test]
+fn real_ip_without_an_address_is_marked() {
+    let p = behind_proxies();
+    for lines in [
+        &["unknown"][..],
+        &[""],
+        &["203.0.113.5, unknown"],
+        &["203.0.113.5", "203.0.113.6:443"],
+        &["203.0.113.5,"],
+    ] {
+        let d = forwarded(&p, lines);
+        assert_eq!(d.client_ip, "192.0.2.1".parse::<IpAddr>().unwrap());
+        assert!(d.real_ip_header && d.real_ip_unusable, "{lines:?}");
+    }
+    let none = forwarded(&p, &[]);
+    assert!(!none.real_ip_header && !none.real_ip_unusable);
+    let other = req("a.example", "/")
+        .peer("203.0.113.200")
+        .header("x-forwarded-for", "unknown")
+        .eval(&p, "https");
+    assert_eq!(other.client_ip, "203.0.113.200".parse::<IpAddr>().unwrap());
+    assert!(!other.real_ip_header && !other.real_ip_unusable);
 }
 
 /// Regression caught: a request whose trusted header is present but unusable (repeated,

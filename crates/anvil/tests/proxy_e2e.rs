@@ -1844,16 +1844,15 @@ async fn trusted_peer_without_a_real_address_takes_no_slot() {
     }
 }
 
-/// Regression caught: a client behind a trusted proxy that passes the client's own header
-/// through sends a list (or garbage), `set_real_ip` keeps the peer address, and the request
-/// was exempt as one from a proxy that named no client: it took no slot at all. Such
+/// Regression caught: a request from a trusted proxy whose header names no address is
+/// exempt as one from a proxy that named no client, and takes no slot at all. Such
 /// requests share the peer's slots; a trusted peer's request with no header takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trusted_peer_with_an_unusable_real_address_takes_a_slot() {
     let (up, gates) = share_upstream().await;
     let dir = tempfile::tempdir().unwrap();
     let anvil = start(&share_config(up.addr, &dir)).await;
-    let list = format!("{A}, {B}");
+    let list = format!("{A}, unknown");
     let mut m1 = send_held(&anvil, &get_as("/hold", &list)).await;
     let mut m2 = send_held(&anvil, &get_as("/hold", &list)).await;
     wait_seen(&up, 2).await;
@@ -1861,6 +1860,7 @@ async fn trusted_peer_with_an_unusable_real_address_takes_a_slot() {
     assert_eq!(refused.status, 503);
     let line = line_with_term(&anvil, "upstream_client_limit").await;
     assert_eq!(line["client_ip"], "127.0.0.1");
+    assert_eq!(line["real_ip_unusable"], true);
     let mut none = send_held(&anvil, &get_as("/hold", "")).await;
     wait_seen(&up, 3).await;
     gates.hold.send(true).unwrap();

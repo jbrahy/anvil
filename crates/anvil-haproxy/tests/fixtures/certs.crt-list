@@ -1,0 +1,3 @@
+# Certificates of the web frontend.
+example.com.pem
+shop.example.pem [alpn h2,http/1.1 ssl-min-ver TLSv1.2]

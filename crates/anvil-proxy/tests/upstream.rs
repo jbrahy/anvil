@@ -158,6 +158,7 @@ async fn client_content_length_not_forwarded() {
         limited: None,
         ambiguous_path: false,
         real_ip_header: false,
+        real_ip_unusable: false,
         site: None,
         skip_log: false,
     };

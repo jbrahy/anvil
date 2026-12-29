@@ -212,6 +212,54 @@ async fn real_ip_is_the_key_after_set_real_ip() {
     );
 }
 
+/// Regression caught: behind a proxy that appends to the header, a client that sends
+/// its own is not counted under the address the proxy saw, or the log does not say that
+/// a header named no address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_behind_an_appending_proxy_is_counted_as_itself() {
+    let up = app().await;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let proxies = list(&dir, "proxies.txt", "127.0.0.1/32\n");
+    let global = format!(
+        "{PER_IP}\n[lists.proxies]\nfile = \"{proxies}\"\nkind = \"cidr\"\n\
+         [trusted_proxies.proxies]\nlist = \"proxies\"\nheader = \"X-Forwarded-For\"\n"
+    );
+    let extra = format!(
+        "\n[[listeners.rules]]\nthen = [{{ set_real_ip = \"proxies\" }}]\n{TRACK}{}",
+        limit("http_req_rate", 3, "{ deny = 429 }")
+    );
+    let anvil = start(&config(up.addr, "5s", &global, &extra)).await;
+    // The client sends a different address each time; the proxy appends the real one,
+    // to the same line or as its own.
+    let sent = [
+        "X-Forwarded-For: 198.51.100.1, 203.0.113.5\r\n",
+        "X-Forwarded-For: 198.51.100.2\r\nX-Forwarded-For: 203.0.113.5\r\n",
+        "X-Forwarded-For: unknown, 203.0.113.5\r\n",
+        "X-Forwarded-For: 198.51.100.4, 203.0.113.5\r\n",
+    ];
+    for (i, header) in sent.into_iter().enumerate() {
+        let r = anvil.roundtrip(&get("/", header)).await;
+        assert_eq!(r.status, if i < 3 { 200 } else { 429 }, "request {}", i + 1);
+    }
+    // Another client behind the same proxy has its own count.
+    let other = get("/", "X-Forwarded-For: 203.0.113.6\r\n");
+    assert_eq!(anvil.roundtrip(&other).await.status, 200);
+    let unusable = get("/unusable", "X-Forwarded-For: unknown\r\n");
+    assert_eq!(anvil.roundtrip(&unusable).await.status, 200);
+    let lines = anvil.log.lines(6).await;
+    assert_eq!(lines.len(), 6);
+    for l in &lines {
+        if l["path"] == "/unusable" {
+            assert_eq!(l["real_ip_unusable"], true, "{l}");
+            assert_eq!(l["client_ip"], "127.0.0.1", "{l}");
+        } else {
+            assert!(l.get("real_ip_unusable").is_none(), "{l}");
+            let ip = l["client_ip"].as_str().unwrap();
+            assert!(ip == "203.0.113.5" || ip == "203.0.113.6", "{l}");
+        }
+    }
+}
+
 /// Regression caught: a site rule's track or limit applies to every method, or a site
 /// phase decision is not applied at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

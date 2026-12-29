@@ -838,6 +838,12 @@ listed.
   (HAProxy's default) is not supported.
 - `bind` on IP addresses, with `ssl`, `crt`, `crt-list`, `alpn h2,http/1.1` and
   `ssl-min-ver TLSv1.2`.
+- A `crt-list` file is read, from the config's directory as map and list files are. A line in it
+  may have, in brackets, `alpn h2,http/1.1` and `ssl-min-ver TLSv1.2`. Any other option, a client
+  certificate check (`verify`, `ca-file`, `ca-verify-file`, `crl-file`) above all, is a SECURITY
+  entry naming the file and line, and the address is not opened. So is a file that cannot be
+  read (an absolute path among them), is larger than 4 MiB or is malformed. SNI filters are a
+  SECURITY approximation: anvil picks a certificate by the names it holds, not by the list.
 - `stick-table` of type `ip` or `ipv6`, with `track-sc0..2 src`.
 
 **Conditions.** Named ACLs and anonymous ones (`{ path /healthz }`), after `if` or `unless`,
@@ -936,9 +942,12 @@ entry names it. Each translated regex assumes HAProxy was built with PCRE or PCR
   and a `set_real_ip = "from_cdn"` action. The condition must be that one named ACL,
   whose every line is `src` addresses or `-f` files with no flags, not declared in `defaults`;
   an anonymous `{ src ... }` is refused. The addresses together may come to at most 4 MiB. It is
-  always a SECURITY approximation: anvil uses the header only when it is sent once and holds one
-  address, where HAProxy takes the last of a repeated header or comma-separated list, and
-  HAProxy 2.4 and earlier keep the address for the rest of the connection. A `set-src` after a
+  always a SECURITY approximation. Both read a repeated header or comma-separated list from the
+  right, but HAProxy takes the last value, where anvil skips the values that are in the
+  condition's addresses and takes the first that is not (the leftmost when all are). HAProxy
+  also reads an IPv4 address with leading zeros or followed by other characters
+  (`192.0.2.1:443`), where anvil stops, and HAProxy 2.4 and earlier keep the address for the
+  rest of the connection. A `set-src` after a
   rule that reads the client address gets a note, since those rules see the proxy's address, as
   in HAProxy. A rule after it that reads the client address (a `src` condition, including one
   on `use_backend`, `track-sc* src` or a rate check) gets a note pointing back to the `set-src`
@@ -1106,7 +1115,7 @@ refuse less or route differently; the entry gives the full difference.
 | `redirect prefix /` | a path starting with `//` is sent back starting with one `/` |
 | `return` with no body | anvil's answer carries `Content-Type: text/plain; charset=utf-8` |
 | `X-Forwarded-For` or `X-Real-IP` from `%[src]` under a condition | set on every request |
-| `set-src` | the header counts only when sent once with one address; HAProxy before 2.5 keeps it for the connection |
+| `set-src` | anvil skips values that are trusted addresses, where HAProxy takes the last; HAProxy before 2.5 keeps it for the connection |
 | `replace-header` | a value holding a character outside printable ASCII is left as it is |
 | `use-service` with `--service` | the handler's behavior was not compared with the Lua |
 | `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
@@ -1479,14 +1488,16 @@ share off.
   address counts as its IPv4 form.
 - A request from a peer inside a `[trusted_proxies]` list takes no slot only when the list's
   header is absent: that proxy named no client. When `set_real_ip` used the header, the request
-  is counted as that client. When the header is present but unusable (repeated, a
-  comma-separated list, or not an address), `set_real_ip` keeps the peer's address and the
-  request takes a slot of the peer's address, so all such requests from one proxy share one
-  pool.
-- The header must be one the proxy overwrites with the address it saw. A proxy that passes a
-  client-supplied value through lets a client choose its own key: it can rotate the value to
-  dodge the share, or name another address to fill that address's share.
-- Over HTTP/2, the per-address request concurrency is otherwise `max_connections_per_ip` times
+  is counted as that client. When the header is present but gives no address (its last entry
+  is not one), `set_real_ip` keeps the peer's address and the request takes a slot of the
+  peer's address, so all such requests from one proxy share one pool. The access log line has
+  `real_ip_unusable` whenever reading stopped at an entry that is not an address.
+- Each proxy must overwrite the header with the address it saw, or append that address to it.
+  A proxy that passes a client-supplied value through unchanged lets a client choose its own
+  key: it can rotate the value to dodge the share, or name another address to fill that
+  address's share. The same holds for a client at an address in the trusted list, which is
+  skipped as a proxy: list the proxies only.
+- Over HTTP/2, the per-address (IPv6 /64) request concurrency is otherwise `max_connections_per_ip` times
   100 streams, so without this share one address could hold an upstream's whole `max_connections`.
 - On HTTP/1, a refused request that sent `Expect: 100-continue` receives the 100 before the 503,
   so it may start sending its body first.
@@ -3137,7 +3148,8 @@ are not touched unless a shared table was added, removed or replaced.
   key changed on disk since anvil started; this process keeps what it read then, and the new files take
   effect after a restart (or a binary upgrade)`. The warning names settings, never a path. A tool that
   rewrites identical files also triggers it, and a replacement of the same length with the same
-  modification time is not noticed.
+  modification time is not noticed. One that is missing or cannot be reached is not a change to report:
+  the reload is refused, as `validate` refuses it.
 
 **Binary upgrade.** The peers listener is not handed over. The new process of a
 [binary upgrade](#binary-upgrade) binds its own on the same address and reads the three files fresh (so an
@@ -3373,7 +3385,8 @@ The access log writes one line when the tunnel ends, with `outcome` `upgrade`, `
 Before enabling WebSocket routes:
 
 - A tunnel holds its connection slots for as long as it lives, and traffic keeps it alive.
-  `max_connections_per_ip` defaults to 256 (peers in `[trusted_proxies]` are not counted),
+  `max_connections_per_ip` defaults to 256 per address, one IPv6 /64 being one address (peers
+  in `[trusted_proxies]` are not counted),
   so lower it or add a `conn_cur` rule if that is too many, and
   size the upstream's [`max_connections`](#max_connections) for the tunnels you expect.
 - A candidate sent with `Expect: 100-continue` is answered `100 Continue` and then the 101.
@@ -3596,15 +3609,24 @@ Every file is answered with validators, and conditional and range requests are h
   `root` that is, sits inside, or holds any of: the config file's directory (so the config,
   its `conf.d` and anything kept beside them); where the config file leads, when it is a
   symbolic link; the `conf.d` directory and where each `conf.d` file that is a link leads;
-  the `[acme]` store; `[tls] cert_dir` and where each link in it leads (the target
+  the `[acme]` store and where a link in it leads; `[tls] cert_dir` and where each link in it leads (the target
   directory of a linked directory, the directory holding the target of a linked file, as
   certbot's `live/` links lead into `archive/`); the directory of `[global] admin_socket`;
   the directory of `[x402] credentials_file` or `challenge_key_file`, or of an `[acme.dns.<label>] credentials_file`;
-  the directory of `[peers] cert`, `key` or `ca`, and the directory holding the file
-  one of them that is a link leads to.
+  the directory of `[peers] cert`, `key` or `ca`; and, for any of these files that is a link
+  (or a chain of links), the directory holding the file it leads to. With a `static_files`
+  root configured, a config that names one of these files through a link that leads nowhere
+  (the file itself, or a directory above it) is refused, since where the file will be cannot
+  be told. A file that is only missing is guarded where it is written. Where anvil's user may
+  not reach the file, a `validate`, start or reload that goes through warns, naming the
+  setting, that where it leads was not checked. A `root` that is one of these directories under another name,
+  is one that holds it under another name, or lies under another name of it (macOS's
+  `/System/Volumes/Data/...`, a bind mount) is refused too. A mount placed inside a `root`,
+  or a mount of a directory below one of these, is not seen. Nor is one seen when the config
+  names one of these files through a mount of a directory inside the `root`.
 - `root` may not be, hold or sit inside a system directory that keeps secrets or kernel
   state: `/etc` (so `/etc/letsencrypt` and `/etc/ssl/private`), `/root`, `/proc`, `/sys`,
-  `/dev`, `/boot` and `/run`. It also refuses a `root` that is or holds `/` or one of the
+  `/dev`, `/boot` and `/run`. On macOS `/System/Volumes/Data` counts as a broad directory. It also refuses a `root` that is or holds `/` or one of the
   other broad directories the [sandbox](#sandbox) never grants whole (`/home`, `/usr`,
   `/var`, `/tmp`, `/opt`, `/srv` and `$HOME`); a directory beneath one of those
   (`/srv/www/docs`) is fine.
@@ -4103,6 +4125,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `peer_ip` | The TCP peer. |
 | `proto` | `http/1.0`, `http/1.1` or `h2`. A rejected HTTP/1 head shows the version in its request line when that line was complete, else `http/1.1`. |
 | `client_ip` | The client after `set_real_ip` (the peer when no rule set it). |
+| `real_ip_unusable` | `true` when reading the header `set_real_ip` takes from a trusted proxy stopped at an entry that is not an address (`client_ip` is then the last proxy named, or the peer); absent otherwise. |
 | `method`, `host`, `path` | Request method, normalized host, path as received without the query. Null when the request was rejected before they were parsed. |
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |
 | `bytes` | Response body bytes sent. |
@@ -4459,8 +4482,8 @@ handoff, plus its shutdown). `firstaction` cannot see the old process.
   524288, about 235930 connections and 460 GiB. The memory check does not bound this: it gates
   admission only, and idle connections are admitted cheaply and can fill their windows later.
   A set `max_connections` or a smaller `h2_connection_window` is the real bound; anvil warns at
-  startup (Linux) when the unset worst case is above the memory limit. Per client address it
-  is at most `max_connections_per_ip` times `h2_connection_window`, 512 MiB at the default of
+  startup (Linux) when the unset worst case is above the memory limit. Per client address (all
+  of an IPv6 /64 is one) it is at most `max_connections_per_ip` times `h2_connection_window`, 512 MiB at the default of
   256 (a peer in `[trusted_proxies]` is not held to that, only to a set `max_connections` and
   the admission check). Lower either to fit the host's memory; `h2_connection_window` ranges
   from 65535 to 16777216, and a stream's window is that or 1 MiB, whichever is less.
@@ -4484,6 +4507,41 @@ Changes an operator can notice after an upgrade, newest first.
     `replay_capacity` sustains about 109 paid requests a second where it did about 364.
   - **A drain waits for a settle call already sent**, within `drain_cap`, even after a second
     signal.
+- **The client behind a list of proxies is found (0.12.1).** `set_real_ip` reads a repeated or
+  comma-separated header as one list and takes the rightmost address that is not in the trusted
+  list; see [Trusted proxies and client IPs](../README.md#trusted-proxies-and-client-ips). Before,
+  such a header left the proxy's address, so behind a proxy that appends, rate rules, address
+  rules, the upstream client share and the log now see the real client, and a limit sized for
+  the proxy's address is now per client. Check that each trusted list holds your proxies only:
+  a client at an address in it is skipped like a proxy. Reading that stops at an entry that is
+  not an address, the first one or one past a trusted proxy, adds the access log key
+  `real_ip_unusable`. An imported `set-src` behaves this way too. A proxy that
+  appends must put the address it saw last. Where a trusted range is shared with other tenants
+  of the same provider, prefer a header the CDN overwrites, such as `CF-Connecting-IP`, over an
+  appended `X-Forwarded-For`.
+- **`anvil import haproxy` reads `crt-list` files (0.12.1).** A line with a client certificate
+  check or another option anvil does not reproduce, and a file it cannot read (an absolute path
+  among them), are SECURITY entries: the import exits 1, writes the INCOMPLETE line and leaves
+  that address closed. A list with SNI filters is a SECURITY approximation (exit 1), with the
+  address open. Before, the file was not opened. Put the `crt-list` file beside
+  `haproxy.cfg`, name it by a relative path and import again. Anvil does not verify client
+  certificates: if the list asked for that, a config an earlier version imported serves the
+  address without the check until you change it.
+- **`max_connections_per_ip` counts an IPv6 /64 as one address (0.12.1).** Clients that share a
+  /64 now share the cap (256 unless set), and `::ffff:a.b.c.d` is counted with `a.b.c.d`. Raise
+  the cap or list a proxy under `[trusted_proxies]` if many users arrive from one /64.
+- **A static root may not expose where a linked secret file really is (0.12.1).** `validate`,
+  startup and reload now refuse a `static_files` root that is, holds or sits inside the
+  directory that a linked `[x402]` or DNS credentials file, or a linked part of the `[acme]`
+  store, leads to, and on macOS a root that reaches such a directory, or the system's, through
+  `/System/Volumes/Data`. On Linux a second name through a bind mount can be refused too. With a
+  `static_files` root, a configured secret file behind a link that leads nowhere now refuses
+  the config, even one anvil would not open (a relative path is looked up from the working
+  directory); a file that is only missing is not refused by this check, and one anvil's user cannot reach is
+  warned about. Every entry of a certificate directory is now looked at, where only the first
+  4096 were. The `access_log` directory checks compare the same way. A config that loaded before
+  can be refused: move the root or the file. A credentials link into your home directory refuses
+  every root beneath it, as a credentials file written there already did.
 - **The IETF `Payment` scheme beside x402 (0.12.0).** Off unless `[x402]` has `payment_auth = true`;
   see [The `Payment` scheme](#the-payment-scheme). Without it, two changes: the access log line of a
   request that carried an x402 payment has a new key, `payment_protocol`, and `forward_auth` refuses

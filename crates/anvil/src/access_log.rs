@@ -742,6 +742,11 @@ pub(crate) struct Entry<'a> {
     /// `http/1.0`, `http/1.1` or `h2`.
     pub proto: &'static str,
     pub client_ip: IpAddr,
+    /// Reading a trusted proxy's client-address header stopped at an entry that is not
+    /// an address, so `client_ip` is the last proxy named, or the peer. Absent on every
+    /// other line.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub real_ip_unusable: bool,
     pub method: Option<&'a str>,
     pub host: Option<&'a str>,
     pub path: Option<&'a str>,
@@ -807,6 +812,7 @@ impl<'a> Entry<'a> {
             peer_ip,
             proto: "http/1.1",
             client_ip: peer_ip,
+            real_ip_unusable: false,
             method: None,
             host: None,
             path: None,
@@ -1628,6 +1634,7 @@ mod tests {
         entry.upstream = Some("app");
         entry.payment_protocol = Some(PaymentProtocol::X402);
         entry.payment_transaction = Some(format!("0x{}", "ab".repeat(32)));
+        entry.real_ip_unusable = true;
         entry.handler = Some("h");
         entry.bytes_client_to_upstream = Some(1);
         entry.bytes_upstream_to_client = Some(2);
@@ -1652,7 +1659,7 @@ mod tests {
             String::from_utf8(plain.clone()).unwrap(),
             "{\"ts\":\"2026-11-18T11:06:40.007Z\",\"listener\":\"http\",\
              \"peer_ip\":\"192.0.2.1\",\"proto\":\"http/1.1\",\"client_ip\":\"192.0.2.1\",\
-             \"method\":\"GET\",\"host\":\"a.test\",\"path\":\"/p\",\"status\":200,\"bytes\":0,\
+             \"real_ip_unusable\":true,\"method\":\"GET\",\"host\":\"a.test\",\"path\":\"/p\",\"status\":200,\"bytes\":0,\
              \"outcome\":\"error\",\"upstream\":\"app\",\"term\":\"ok\",\"dur_ms\":0,\
              \"upstream_ms\":null,\"x402\":null,\"payer\":null,\"payment_protocol\":\"x402\",\
              \"payment_transaction\":\"0xabababababababababababababababababababababababababababababababab\",\

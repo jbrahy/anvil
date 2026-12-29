@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-capacity"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "libc",
  "tracing",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-config"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "rustix",
  "serde",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-h1"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anvil-message",
  "bytes",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-message"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anvil-policy",
  "http",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-peers"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anvil-policy",
  "anvil-stick",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-policy"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anvil-config",
  "anvil-stick",
@@ -122,14 +122,14 @@ dependencies = [
 
 [[package]]
 name = "anvil-stick"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "parking_lot",
 ]
 
 [[package]]
 name = "anvil-tls"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anvil-policy",
  "arc-swap",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-x402"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anvil-capacity",
  "aws-lc-rs",
