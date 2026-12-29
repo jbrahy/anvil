@@ -10,7 +10,7 @@ use crate::engine::{ANSWER_BY, Inner, hex};
 use crate::eth::Hash;
 use crate::journal::{End, Outcome, Payment, Sent};
 use crate::sender::{Sender, now};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -95,6 +95,8 @@ struct Memory {
     final_from: u64,
     /// Whether it has been logged that sales are stopped.
     stopped: bool,
+    /// The numbers of dropped payments that have been logged as sent again.
+    dropped: HashSet<u64>,
     /// Since when a number below the open ones has been free.
     gap: Option<Instant>,
     warned: Option<Instant>,
@@ -337,13 +339,13 @@ impl Inner {
              ones wait behind it"
         ));
         if let Some(payment) = ended {
-            self.send_ended(&payment);
+            self.send_ended(&payment, memory);
         }
     }
 
     /// Sends the transaction an ended payment was recorded with, the same bytes, unless the
     /// journal has failed: what is in memory may then not be on the disk.
-    fn send_ended(&self, payment: &Payment) {
+    fn send_ended(&self, payment: &Payment, memory: &mut Memory) {
         let (halted, poisoned) = {
             let (book, poisoned) = self.sender.book();
             (book.halted, poisoned)
@@ -352,9 +354,20 @@ impl Inner {
             return;
         };
         let sent = payment.sent.iter().find(|s| s.hash == end.hash);
-        if let Some(sent) = sent {
-            self.send(sent.raw.clone());
+        let Some(sent) = sent else {
+            return;
+        };
+        // Once for each: it is sent every minute until it is mined.
+        if end.how == Outcome::Paid && memory.dropped.insert(payment.number) {
+            eprintln!(
+                "anvil-pay: WARN payer {}'s payment of {} was dropped from the chain: \
+                 transaction {} is sent again",
+                payment.auth.from,
+                payment.auth.value,
+                hex(end.hash)
+            );
         }
+        self.send(sent.raw.clone());
     }
 
     /// Ends as unpaid an open payment whose number another program used: none of its
@@ -385,16 +398,29 @@ impl Inner {
         };
         let ended = self.sender.end(auth.clone(), sent.hash, how, 0).await;
         if ended.is_some() {
-            let what = match used {
-                true => "was collected by another transaction: check it before asking again",
-                false => "was not made with it",
-            };
-            eprintln!(
-                "anvil-pay: ERROR another program used the key: transaction number {} of the \
-                 gas wallet is not ours, and payer {}'s payment of {} {what}. Stop that \
-                 program or change the key; see docs/anvil-pay.md",
-                payment.number, auth.from, auth.value
+            let ours: Vec<String> = payment.sent.iter().map(|s| hex(s.hash)).collect();
+            let ours = ours.join(", ");
+            let which = format!(
+                "payer {} of {}, nonce {}, our transactions {ours}",
+                auth.from,
+                auth.value,
+                hex(auth.nonce)
             );
+            let number = payment.number;
+            match used {
+                true => eprintln!(
+                    "anvil-pay: ERROR transaction number {number} of the gas wallet is used and \
+                     the providers know none of ours; the authorization is marked used \
+                     (collected by another transaction, by one of ours the providers no longer \
+                     know, or cancelled by the payer); check before refunding or asking again: \
+                     {which}"
+                ),
+                false => eprintln!(
+                    "anvil-pay: ERROR another program used the key: transaction number \
+                     {number} of the gas wallet is not ours, so this was not made with it: \
+                     {which}. Stop that program or change the key; see docs/anvil-pay.md"
+                ),
+            }
         }
         ended.is_some()
     }
@@ -541,7 +567,16 @@ impl Inner {
         for (payment, end) in &due {
             let (from, value) = (payment.auth.from, payment.auth.value);
             let there = match self.standing(payment, block).await {
-                Some(Standing::Holds) => true,
+                Some(Standing::Holds) => {
+                    if memory.dropped.remove(&payment.number) {
+                        eprintln!(
+                            "anvil-pay: the dropped transaction {} of payer {from} is mined \
+                             again",
+                            hex(end.hash)
+                        );
+                    }
+                    true
+                }
                 Some(Standing::Collected(hash)) => {
                     eprintln!(
                         "anvil-pay: ERROR a payment recorded as not made was collected after \
@@ -558,7 +593,7 @@ impl Inner {
                     // While its number is free the transaction can still be mined, and every
                     // later one waits for it: it is kept, and sent again.
                     if count <= payment.number {
-                        self.send_ended(payment);
+                        self.send_ended(payment, memory);
                         continue;
                     }
                     if time < end.time.saturating_add(GONE_AFTER) {

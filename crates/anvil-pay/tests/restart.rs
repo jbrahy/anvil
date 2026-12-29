@@ -990,6 +990,13 @@ fn finalize(chain: &mut common::chain::State) {
 /// its bytes are gone and every later number waits for good.
 #[tokio::test]
 async fn a_dropped_block_with_no_sale_after_is_sent_again_and_sales_go_on() {
+    let test = "a_dropped_block_with_no_sale_after_is_sent_again_and_sales_go_on";
+    if let Some(lines) = logged(test) {
+        for line in ["was dropped from the chain", "is mined again"] {
+            assert_eq!(lines.matches(line).count(), 1, "{line}: {lines}");
+        }
+        return;
+    }
     let shop = shop().await;
     let engine = shop.engine(quick()).await;
     shop.sells(&engine, 1).await;
@@ -1320,10 +1327,16 @@ async fn no_word_on_a_receipt_gives_nothing_up() {
 async fn a_given_up_payment_that_was_collected_says_so() {
     let test = "a_given_up_payment_that_was_collected_says_so";
     if let Some(lines) = logged(test) {
-        assert!(
-            lines.contains("was collected by another transaction"),
-            "{lines}"
-        );
+        let what = "the authorization is marked used (collected by another transaction";
+        assert!(lines.contains(what), "{lines}");
+        for named in [
+            "payer 0x",
+            " of 10000,",
+            "nonce 0x0101",
+            "our transactions 0x",
+        ] {
+            assert!(lines.contains(named), "{named}: {lines}");
+        }
         return;
     }
     let shop = shop().await;

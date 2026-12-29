@@ -1173,6 +1173,8 @@ async fn a_call_that_arrived_too_long_ago_signs_nothing() {
         let arrived = now.checked_sub(ago).unwrap_or(now - SEND_BY);
         let answer = engine.settle_at(&paid, &required(), &ANVIL, arrived).await;
         unsigned(&answer, reason::BUSY);
+        // Nothing checked the signature, so nobody is named.
+        assert_eq!(answer.payer, None);
     }
     assert_eq!((shop.stand.calls(), shop.pool()), (0, 0));
     assert_eq!(shop.journal().open().count(), 0);

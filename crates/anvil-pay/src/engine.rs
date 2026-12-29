@@ -444,7 +444,8 @@ impl Inner {
             None => {}
         }
         if Instant::now() >= call.send_by {
-            return self.refused(reason::BUSY, Some(call.auth.from), None);
+            // The signature has not been checked: nobody is named.
+            return self.refused(reason::BUSY, None, None);
         }
         let (reason, payer) = match self.judge(payment, required, call.send_by).await {
             Ok(good) => match self.collect(&call, good).await {
