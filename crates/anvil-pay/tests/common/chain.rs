@@ -484,6 +484,8 @@ struct Provider {
     faults: Faults,
     /// Each method asked for, in order.
     asked: Vec<String>,
+    /// And each call's parameters.
+    params: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -542,6 +544,11 @@ impl StandIn {
 
     /// The providers' URLs as the config reads them.
     pub fn rpc(&self) -> Vec<RpcUrl> {
+        self.config().rpc
+    }
+
+    /// A config of these providers, for [`SHOP`] and [`TOKEN`].
+    pub fn config(&self) -> Config {
         let dir = tempfile::Builder::new()
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
@@ -563,7 +570,7 @@ low_gas_eth = "0.0002"
             self.urls
         );
         std::fs::write(&path, text).unwrap();
-        Config::load(&path).unwrap().rpc
+        Config::load(&path).unwrap()
     }
 
     pub fn chain(&self) -> Chain {
@@ -591,6 +598,15 @@ low_gas_eth = "0.0002"
             .lock()
             .unwrap()
             .asked
+            .clone()
+    }
+
+    /// The parameters of each call, as [`StandIn::asked`] names them.
+    pub fn params(&self, provider: usize) -> Vec<Value> {
+        self.shared.providers[provider]
+            .lock()
+            .unwrap()
+            .params
             .clone()
     }
 
@@ -676,6 +692,7 @@ async fn answer(request: Request<Incoming>, shared: &Shared, i: usize) -> Respon
     let text = {
         let mut provider = shared.providers[i].lock().unwrap();
         provider.asked.push(method.clone());
+        provider.params.push(params.clone());
         let faults = &provider.faults;
         let selector = params[0]["data"].as_str().and_then(|data| data.get(..10));
         let said = selector
