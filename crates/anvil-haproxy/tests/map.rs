@@ -2163,7 +2163,7 @@ fn bind_lines_with_options_anvil_lacks_open_nothing() {
 }
 
 #[test]
-fn crt_list_noted_not_errored() {
+fn plain_crt_list_noted_not_errored() {
     let (text, r) = fixture("tls.cfg");
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
     let line = line_of(&text, "crt-list");
@@ -2188,6 +2188,150 @@ fn crt_list_noted_not_errored() {
     assert_eq!(r.config.listeners[1].tls.as_deref(), Some("auto"));
     assert!(r.unsupported.is_empty(), "{:#?}", r.unsupported);
     compiled(&r);
+}
+
+/// A frontend with one TLS bind reading `certs.crt-list`, holding `list`, and one
+/// cleartext bind.
+fn with_crt_list(list: Option<&str>, named: &str) -> (tempfile::TempDir, String, MapResult) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    if let Some(list) = list {
+        std::fs::write(dir.path().join("certs.crt-list"), list).unwrap();
+    }
+    let text = format!(
+        "defaults\n mode http\nfrontend web\n bind 127.0.0.1:1\n \
+         bind 127.0.0.1:2 ssl crt-list {named} alpn h2,http/1.1\n default_backend app\n\
+         backend app\n server a 127.0.0.1:19001\n"
+    );
+    let r = run_in(dir.path(), &text);
+    (dir, text, r)
+}
+
+/// The TLS address is left closed and every entry of its line is SECURITY; returns them.
+fn crt_list_refused(r: &MapResult, text: &str) -> String {
+    let found = at(r, line_of(text, "crt-list"));
+    assert!(!found.is_empty(), "nothing reported:\n{}", r.toml);
+    assert!(found.iter().all(|u| u.is_security()), "{found:#?}");
+    assert!(!r.toml.contains("127.0.0.1:2"), "{}", r.toml);
+    assert_eq!(r.config.listeners.len(), 1, "{}", r.toml);
+    let reasons: Vec<&str> = found.iter().map(|u| u.reason.as_str()).collect();
+    reasons.join("\n")
+}
+
+/// Regression: an option of a `crt-list` line, a client certificate check among them, is
+/// lost and the import reports itself complete.
+#[test]
+fn crt_list_options_are_security_entries_naming_file_and_line() {
+    for (options, names) in [
+        ("[verify required]", "verify"),
+        ("[verify optional ca-file ca.pem]", "verify"),
+        ("[ca-file ca.pem]", "ca-file"),
+        ("[crl-file list.pem]", "crl-file"),
+        ("[ca-verify-file ca.pem]", "ca-verify-file"),
+        ("[alpn h2 verify required]", "verify"),
+        ("[alpn h2]", "alpn"),
+        ("[ssl-min-ver TLSv1.3]", "ssl-min-ver"),
+        ("[ssl-max-ver TLSv1.2]", "ssl-max-ver"),
+        ("[no-alpn]", "no-alpn"),
+        ("[ocsp-update on]", "ocsp-update"),
+        ("[something-new]", "an option anvil does not know"),
+    ] {
+        for space in [" ", ""] {
+            let list = format!("# one\na.pem\nb.pem{space}{options} b.example\n");
+            let (_dir, text, r) = with_crt_list(Some(&list), "certs.crt-list");
+            let why = crt_list_refused(&r, &text);
+            assert!(why.contains("certs.crt-list line 3"), "{why}");
+            assert!(why.contains(names), "{names}: {why}");
+        }
+    }
+}
+
+/// Regression: a list anvil cannot read or cannot parse is taken for one with no options.
+#[test]
+fn crt_list_unread_or_malformed_is_a_security_entry() {
+    let large = "#\n".repeat(3 * 1024 * 1024);
+    for (list, named) in [
+        (None, "certs.crt-list"),
+        (None, "/etc/haproxy/certs.crt-list"),
+        (Some(large.as_str()), "certs.crt-list"),
+        (Some("a.pem [verify required\n"), "certs.crt-list"),
+        (Some("a.pem verify required]\n"), "certs.crt-list"),
+        (Some("a.pem [] [verify required]\n"), "certs.crt-list"),
+        (Some("[verify required] a.pem\n"), "certs.crt-list"),
+        (
+            Some("a.pem b.example [alpn h2,http/1.1]\n"),
+            "certs.crt-list",
+        ),
+        (Some("a.pem\0 [verify required]\n"), "certs.crt-list"),
+    ] {
+        let (_dir, text, r) = with_crt_list(list, named);
+        let why = crt_list_refused(&r, &text);
+        assert!(why.contains("crt-list"), "{why}");
+    }
+}
+
+/// Regression: a list outside the config's directory is read, or taken for one with no
+/// options.
+#[test]
+fn a_crt_list_outside_the_config_directory_is_not_read() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(dir.path().join("outside.crt-list"), "a.pem\n").unwrap();
+    let text = front(" bind 127.0.0.1:2 ssl crt-list ../outside.crt-list");
+    let r = run_in(&config, &text);
+    let why = reported(&r, &text, "crt-list").reason;
+    assert!(why.contains("outside the config's directory"), "{why}");
+    assert!(!r.toml.contains("127.0.0.1:2"), "{}", r.toml);
+}
+
+/// Regression: a list that holds nothing anvil does otherwise stops the import.
+#[test]
+fn crt_list_without_other_options_stays_a_note() {
+    for list in [
+        "# c [verify required]\n\n  a.pem\nb.pem []\n",
+        "a.pem [alpn h2,http/1.1 ssl-min-ver TLSv1.2]\n",
+    ] {
+        let (_dir, _text, r) = with_crt_list(Some(list), "certs.crt-list");
+        assert!(r.unsupported.is_empty(), "{list:?}: {:#?}", r.unsupported);
+        assert_eq!(r.config.listeners.len(), 2, "{}", r.toml);
+        compiled(&r);
+    }
+}
+
+/// Regression: SNI filters, which say who gets which certificate and under strict-sni
+/// who is served at all, are dropped and the import reports itself complete.
+#[test]
+fn crt_list_sni_filters_are_a_security_approximation() {
+    for list in [
+        "a.pem *.example.com !admin.example.com\n",
+        "a.pem [alpn h2,http/1.1] www.example.com\n",
+    ] {
+        let (_dir, text, r) = with_crt_list(Some(list), "certs.crt-list");
+        let u = approximate(&r, &text, "crt-list");
+        assert!(u.is_security(), "{}", u.reason);
+        assert!(u.reason.contains("certs.crt-list line 1"), "{}", u.reason);
+        assert!(u.reason.contains("SNI filters"), "{}", u.reason);
+        // The address is opened: no client check is lost.
+        assert_eq!(r.config.listeners.len(), 2, "{}", r.toml);
+        compiled(&r);
+    }
+}
+
+/// Regression: only the first `crt-list` of a bind line is read, or the output of a
+/// refused one loads without the INCOMPLETE line.
+#[test]
+fn every_crt_list_of_a_line_is_read_and_the_output_is_incomplete() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    std::fs::write(dir.path().join("plain"), "a.pem\n").unwrap();
+    std::fs::write(dir.path().join("checked"), "b.pem [verify required]\n").unwrap();
+    let text = front(" bind 127.0.0.1:2 ssl crt-list plain crt-list checked");
+    let r = run_in(dir.path(), &text);
+    let why = reported(&r, &text, "crt-list").reason;
+    assert!(why.contains("checked line 1"), "{why}");
+    let out = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    write_output(&r, &out.path().join("out"), false).unwrap();
+    let written = std::fs::read_to_string(out.path().join("out/anvil.toml")).unwrap();
+    assert!(written.contains("\n# INCOMPLETE:"), "{written}");
 }
 
 #[test]

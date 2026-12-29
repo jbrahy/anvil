@@ -838,6 +838,12 @@ listed.
   (HAProxy's default) is not supported.
 - `bind` on IP addresses, with `ssl`, `crt`, `crt-list`, `alpn h2,http/1.1` and
   `ssl-min-ver TLSv1.2`.
+- A `crt-list` file is read, from the config's directory as map and list files are. A line in it
+  may have, in brackets, `alpn h2,http/1.1` and `ssl-min-ver TLSv1.2`. Any other option, a client
+  certificate check (`verify`, `ca-file`, `ca-verify-file`, `crl-file`) above all, is a SECURITY
+  entry naming the file and line, and the address is not opened. So is a file that cannot be
+  read (an absolute path among them), is larger than 4 MiB or is malformed. SNI filters are a
+  SECURITY approximation: anvil picks a certificate by the names it holds, not by the list.
 - `stick-table` of type `ip` or `ipv6`, with `track-sc0..2 src`.
 
 **Conditions.** Named ACLs and anonymous ones (`{ path /healthz }`), after `if` or `unless`,

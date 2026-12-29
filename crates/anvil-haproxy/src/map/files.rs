@@ -50,12 +50,26 @@ impl std::fmt::Debug for CopiedFile {
 /// letter or is a bracketed IPv6 address.
 type Listed = Result<(String, bool, bool), String>;
 
+/// What a `crt-list` file asks for beyond naming certificates.
+#[derive(Clone, Default)]
+pub(crate) struct CrtList {
+    /// Why anvil does not do what the file says; empty when it does.
+    pub problems: Vec<String>,
+    /// The first line with SNI filters.
+    pub filtered: Option<usize>,
+}
+
+/// Most lines of one `crt-list` named one by one.
+const MAX_CRT_LIST_PROBLEMS: usize = 10;
+
 pub(crate) struct Files {
     /// The config's directory, canonicalized; `None` when no file may be read.
     base: Option<PathBuf>,
     pub copied: Vec<CopiedFile>,
     /// What `list` said of each file reference, so a file named many times is read once.
     listed: std::collections::BTreeMap<(String, CopiedKind), Listed>,
+    /// What `crt_list` said of each file reference, for the same reason.
+    crt_lists: std::collections::BTreeMap<String, CrtList>,
 }
 
 impl Files {
@@ -64,6 +78,7 @@ impl Files {
             base,
             copied: Vec::new(),
             listed: Default::default(),
+            crt_lists: Default::default(),
         }
     }
 
@@ -110,6 +125,25 @@ impl Files {
             return Err("the referenced file is larger than 4 MiB");
         }
         Ok((path, text))
+    }
+
+    /// What the `crt-list` file `written` names asks for. A file anvil cannot read says
+    /// nothing about its client certificate checks, so that is a problem too.
+    pub fn crt_list(&mut self, written: &str) -> CrtList {
+        if let Some(known) = self.crt_lists.get(written) {
+            return known.clone();
+        }
+        let out = match self.read(written) {
+            Ok((_, text)) => crt_list_lines(written, &text),
+            Err(why) => CrtList {
+                problems: vec![format!(
+                    "crt-list {written}: {why}, so what it asks of clients is unknown"
+                )],
+                filtered: None,
+            },
+        };
+        self.crt_lists.insert(written.to_string(), out.clone());
+        out
     }
 
     /// The `[lists]` name of a list file whose every entry anvil reads as HAProxy does,
@@ -224,6 +258,105 @@ impl Files {
         });
         name
     }
+}
+
+/// The lines of a `crt-list` as HAProxy reads them: `#` in the first column is a comment,
+/// `[` and `]` stand apart with or without spaces, and a line is a certificate, its
+/// options in brackets, then SNI filters.
+fn crt_list_lines(written: &str, text: &str) -> CrtList {
+    let mut out = CrtList::default();
+    let mut more = 0usize;
+    for (i, line) in text.lines().enumerate() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let spaced = line.replace('[', " [ ").replace(']', " ] ");
+        let words: Vec<&str> = spaced.split_ascii_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let at = i + 1;
+        match crt_list_line(line, &words) {
+            Ok(false) => {}
+            Ok(true) => {
+                out.filtered.get_or_insert(at);
+            }
+            Err(_) if out.problems.len() == MAX_CRT_LIST_PROBLEMS => more += 1,
+            Err(why) => out
+                .problems
+                .push(format!("crt-list {written} line {at} {why}")),
+        }
+    }
+    if more > 0 {
+        out.problems.push(format!(
+            "crt-list {written}: {more} more lines that anvil does not reproduce"
+        ));
+    }
+    out
+}
+
+/// Whether a `crt-list` line has SNI filters, or why anvil does not do what it says.
+fn crt_list_line(line: &str, words: &[&str]) -> Result<bool, String> {
+    if line.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return Err("holds a control character".to_string());
+    }
+    let open = words.iter().position(|w| *w == "[");
+    let close = words.iter().position(|w| *w == "]");
+    let brackets = words.iter().filter(|w| matches!(**w, "[" | "]")).count();
+    let (options, filters) = match (open, close) {
+        (None, None) => (&[][..], &words[1..]),
+        (Some(1), Some(close)) if close > 1 && brackets == 2 => {
+            (&words[2..close], &words[close + 1..])
+        }
+        _ => return Err("is malformed: the brackets of its options".to_string()),
+    };
+    // Named first whatever stands before them: they decide who is served.
+    const CLIENT_CHECKS: [&str; 4] = ["verify", "ca-file", "ca-verify-file", "crl-file"];
+    if let Some(check) = CLIENT_CHECKS.iter().find(|c| options.contains(c)) {
+        return Err(format!(
+            "asks for a client certificate check ({check}), which anvil does not do"
+        ));
+    }
+    let mut options = options.iter();
+    while let Some(&option) = options.next() {
+        // What a `bind` line may say too.
+        let same = matches!(
+            (option, options.next()),
+            ("alpn", Some(&"h2,http/1.1")) | ("ssl-min-ver", Some(&"TLSv1.2"))
+        );
+        if !same {
+            // Named only when it is HAProxy's word: any other text could be a secret.
+            const KNOWN: [&str; 20] = [
+                "allow-0rtt",
+                "alpn",
+                "ciphers",
+                "ciphersuites",
+                "client-sigalgs",
+                "crt",
+                "curves",
+                "ecdhe",
+                "issuer",
+                "key",
+                "ktls",
+                "no-alpn",
+                "no-ca-names",
+                "npn",
+                "ocsp",
+                "ocsp-update",
+                "sctl",
+                "sigalgs",
+                "ssl-max-ver",
+                "ssl-min-ver",
+            ];
+            let named = if KNOWN.contains(&option) {
+                option
+            } else {
+                "an option anvil does not know"
+            };
+            return Err(format!("has options anvil does not reproduce: {named}"));
+        }
+    }
+    Ok(!filters.is_empty())
 }
 
 /// `name`, or the first `name-N` that is free.
