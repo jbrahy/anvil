@@ -280,6 +280,29 @@ fn cloudflare_real_ip() {
     assert!(out.ends_with("client_ip: 198.51.100.4\n"), "{out}");
 }
 
+/// Regression caught: `explain` shows the peer's address for a real-IP header it could
+/// not read, and does not say why.
+#[test]
+fn explain_notes_a_real_ip_header_it_could_not_read() {
+    let out = explain(&[
+        "--host",
+        "a.example",
+        "--path",
+        "/",
+        "--peer-ip",
+        "173.245.48.7",
+        "--header",
+        "CF-Connecting-IP: unknown",
+    ]);
+    assert!(
+        out.ends_with(
+            "note: the real-IP header holds an entry that is not an address\n\
+             client_ip: 173.245.48.7\n"
+        ),
+        "{out}"
+    );
+}
+
 #[test]
 fn default_peer_ip_is_reported_last() {
     let out = explain(&["--host", "a.example", "--path", "/healthz"]);

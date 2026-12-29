@@ -5879,17 +5879,28 @@ fn set_src_reads_the_header_as_haproxy_does_where_it_says_so() {
         );
     }
     assert_eq!(client_after(&p, peer, &[]), peer);
-    // Where HAProxy takes the last value, or reads an IPv4 address up to what follows
-    // it, anvil keeps the peer's address; the report says so.
+    // Both take the last value of a list or of a repeated header.
     for fields in [
         &[("x-client", "198.51.100.7, 198.51.100.8")][..],
         &[("x-client", "198.51.100.7"), ("x-client", "198.51.100.8")][..],
-        &[("x-client", "198.51.100.7:443")][..],
-        &[("x-client", "198.051.100.7")][..],
     ] {
-        assert_eq!(client_after(&p, peer, fields), peer, "{fields:?}");
+        assert_eq!(client_after(&p, peer, fields), "198.51.100.8", "{fields:?}");
     }
-    for words in ["comma", "repeated", "leading zeros", "192.0.2.1:443"] {
+    // Where HAProxy takes a last value that is a trusted address, or reads an IPv4
+    // address up to what follows it, anvil does otherwise; the report says so.
+    let fields = [("x-client", "198.51.100.7, 192.0.2.9")];
+    assert_eq!(client_after(&p, peer, &fields), "198.51.100.7");
+    for value in ["198.51.100.7:443", "198.051.100.7"] {
+        let got = client_after(&p, peer, &[("x-client", value)]);
+        assert_eq!(got, peer, "{value:?}");
+    }
+    for words in [
+        "comma",
+        "repeated",
+        "trusted",
+        "leading zeros",
+        "192.0.2.1:443",
+    ] {
         assert!(u.reason.contains(words), "{words}: {}", u.reason);
     }
 }
@@ -8276,7 +8287,7 @@ fn an_edge_shaped_config_imports_whole() {
             "set-src",
             true,
             true,
-            "anvil uses the header only when it is sent once",
+            "anvil skips the values that are addresses in the trusted list",
         ),
         ("deny if banned_host", false, true, HOST),
         ("deny if admin_path", false, true, PATH),

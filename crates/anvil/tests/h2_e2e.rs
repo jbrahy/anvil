@@ -1519,3 +1519,28 @@ async fn h2_cut_while_upstream_is_quiet_resets_only_the_stream() {
         "the connection was closed for one reset stream"
     );
 }
+
+/// Regression caught: an HTTP/2 line does not say that the real-IP header gave no
+/// address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_log_marks_a_real_ip_header_without_an_address() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let rule = "\n[[listeners.rules]]\nthen = [{ set_real_ip = \"proxies\" }]\n";
+    let t = start_h2(hello().await, &trusted_loopback(&dir), rule).await;
+    let (sr, _conn) = connect(&t).await;
+    let req = Request::get("https://a.test/p")
+        .header("x-real", "unknown")
+        .body(())
+        .unwrap();
+    let (answer, _) = sr
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(req, true)
+        .unwrap();
+    assert_eq!(answer.await.unwrap().status(), 200);
+    let line = &t.anvil.log.lines(1).await[0];
+    assert_eq!(line["proto"], "h2", "{line}");
+    assert_eq!(line["real_ip_unusable"], true, "{line}");
+}

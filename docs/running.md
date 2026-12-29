@@ -936,9 +936,12 @@ entry names it. Each translated regex assumes HAProxy was built with PCRE or PCR
   and a `set_real_ip = "from_cdn"` action. The condition must be that one named ACL,
   whose every line is `src` addresses or `-f` files with no flags, not declared in `defaults`;
   an anonymous `{ src ... }` is refused. The addresses together may come to at most 4 MiB. It is
-  always a SECURITY approximation: anvil uses the header only when it is sent once and holds one
-  address, where HAProxy takes the last of a repeated header or comma-separated list, and
-  HAProxy 2.4 and earlier keep the address for the rest of the connection. A `set-src` after a
+  always a SECURITY approximation. Both read a repeated header or comma-separated list from the
+  right, but HAProxy takes the last value, where anvil skips the values that are in the
+  condition's addresses and takes the first that is not (the leftmost when all are). HAProxy
+  also reads an IPv4 address with leading zeros or followed by other characters
+  (`192.0.2.1:443`), where anvil stops, and HAProxy 2.4 and earlier keep the address for the
+  rest of the connection. A `set-src` after a
   rule that reads the client address gets a note, since those rules see the proxy's address, as
   in HAProxy. A rule after it that reads the client address (a `src` condition, including one
   on `use_backend`, `track-sc* src` or a rate check) gets a note pointing back to the `set-src`
@@ -1106,7 +1109,7 @@ refuse less or route differently; the entry gives the full difference.
 | `redirect prefix /` | a path starting with `//` is sent back starting with one `/` |
 | `return` with no body | anvil's answer carries `Content-Type: text/plain; charset=utf-8` |
 | `X-Forwarded-For` or `X-Real-IP` from `%[src]` under a condition | set on every request |
-| `set-src` | the header counts only when sent once with one address; HAProxy before 2.5 keeps it for the connection |
+| `set-src` | anvil skips values that are trusted addresses, where HAProxy takes the last; HAProxy before 2.5 keeps it for the connection |
 | `replace-header` | a value holding a character outside printable ASCII is left as it is |
 | `use-service` with `--service` | the handler's behavior was not compared with the Lua |
 | `sc*_http_req_rate`, `stick-table` | the rate window and eviction differ; an IPv6 bind makes a `type ip` table count clients HAProxy did not |
@@ -1479,13 +1482,15 @@ share off.
   address counts as its IPv4 form.
 - A request from a peer inside a `[trusted_proxies]` list takes no slot only when the list's
   header is absent: that proxy named no client. When `set_real_ip` used the header, the request
-  is counted as that client. When the header is present but unusable (repeated, a
-  comma-separated list, or not an address), `set_real_ip` keeps the peer's address and the
-  request takes a slot of the peer's address, so all such requests from one proxy share one
-  pool.
-- The header must be one the proxy overwrites with the address it saw. A proxy that passes a
-  client-supplied value through lets a client choose its own key: it can rotate the value to
-  dodge the share, or name another address to fill that address's share.
+  is counted as that client. When the header is present but gives no address (its last entry
+  is not one), `set_real_ip` keeps the peer's address and the request takes a slot of the
+  peer's address, so all such requests from one proxy share one pool. The access log line has
+  `real_ip_unusable` whenever reading stopped at an entry that is not an address.
+- Each proxy must overwrite the header with the address it saw, or append that address to it.
+  A proxy that passes a client-supplied value through unchanged lets a client choose its own
+  key: it can rotate the value to dodge the share, or name another address to fill that
+  address's share. The same holds for a client at an address in the trusted list, which is
+  skipped as a proxy: list the proxies only.
 - Over HTTP/2, the per-address request concurrency is otherwise `max_connections_per_ip` times
   100 streams, so without this share one address could hold an upstream's whole `max_connections`.
 - On HTTP/1, a refused request that sent `Expect: 100-continue` receives the 100 before the 503,
@@ -4095,6 +4100,7 @@ frames; when a gap runs out the client connection is closed and the log says
 | `peer_ip` | The TCP peer. |
 | `proto` | `http/1.0`, `http/1.1` or `h2`. A rejected HTTP/1 head shows the version in its request line when that line was complete, else `http/1.1`. |
 | `client_ip` | The client after `set_real_ip` (the peer when no rule set it). |
+| `real_ip_unusable` | `true` when reading the header `set_real_ip` takes from a trusted proxy stopped at an entry that is not an address (`client_ip` is then the last proxy named, or the peer); absent otherwise. |
 | `method`, `host`, `path` | Request method, normalized host, path as received without the query. Null when the request was rejected before they were parsed. |
 | `status` | Status written to the client; null when no response was written (for example the client stopped sending its body). |
 | `bytes` | Response body bytes sent. |

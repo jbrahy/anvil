@@ -117,6 +117,9 @@ pub struct Decision {
     /// whether or not the value was usable. False when the header was absent: the peer
     /// (a trusted proxy) named no client.
     pub real_ip_header: bool,
+    /// Reading such a header stopped at an entry that is not an address, so the client
+    /// address is the last proxy named, or stayed as it was: the access log says so.
+    pub real_ip_unusable: bool,
     /// The site the listener routed the request to (its rules ran, or its upstream answered),
     /// whatever the outcome; `None` when the listener's own rules decided or no site matched.
     pub site: Option<String>,
@@ -287,6 +290,8 @@ struct Walk<'t> {
     ambiguous: bool,
     /// See `Decision::real_ip_header`.
     real_ip_header: bool,
+    /// See `Decision::real_ip_unusable`.
+    real_ip_unusable: bool,
     trace: Option<&'t mut Vec<String>>,
     /// With a trace: the rules the walk reached whose match holds a `rate` matcher, as
     /// the trace labels them. Empty without one.
@@ -495,6 +500,7 @@ impl Policy {
             rate_matched: false,
             ambiguous: false,
             real_ip_header: false,
+            real_ip_unusable: false,
             trace,
             rate_rules: Vec::new(),
         };
@@ -516,6 +522,7 @@ impl Policy {
                 limited: None,
                 ambiguous_path: false,
                 real_ip_header: false,
+                real_ip_unusable: false,
                 site: None,
                 skip_log: false,
             };
@@ -629,6 +636,7 @@ impl Policy {
             limited,
             ambiguous_path: w.ambiguous,
             real_ip_header: w.real_ip_header,
+            real_ip_unusable: w.real_ip_unusable,
             site: routed.map(|(name, _)| name),
             skip_log,
         };
@@ -718,6 +726,7 @@ impl Policy {
                 w.tracked.clone(),
                 w.limit.clone(),
                 w.real_ip_header,
+                w.real_ip_unusable,
             );
             if last_hit.is_some() {
                 w.limit = last_hit;
@@ -743,6 +752,7 @@ impl Policy {
                     w.tracked = saved.6;
                     w.limit = saved.7;
                     w.real_ip_header = saved.8;
+                    w.real_ip_unusable = saved.9;
                 }
             }
         }
@@ -808,8 +818,9 @@ impl Policy {
                     }));
                 }
                 CompiledAction::SetRealIp { list, header } => {
-                    if self.real_ip(list, header, req, state) {
+                    if let Some(stopped) = self.real_ip(list, header, req, state) {
                         w.real_ip_header = true;
+                        w.real_ip_unusable |= stopped;
                     }
                 }
                 CompiledAction::Site(s) if listener_phase => {
@@ -869,33 +880,53 @@ impl Policy {
         RuleResult::Continue
     }
 
-    /// Sets the client address from `header` when the peer is in `list`. Returns true when
-    /// the peer is in `list` and the header is present, usable or not.
+    /// Sets the client address from `header` when the peer is in `list`. Every value of
+    /// the header is one list, read from the right: each proxy appends the address it
+    /// saw, so the client is the first entry that is not in `list` (the leftmost when all
+    /// are). Entries to its left are the client's own words and are never read. Reading
+    /// also stops at an entry that is no address, keeping the last proxy named.
+    ///
+    /// `None` when the peer is not in `list` or the header is absent; otherwise whether
+    /// reading stopped at an entry that is no address.
     fn real_ip(
         &self,
         list: &str,
         header: &HeaderName,
         req: &RequestFacts,
         state: &mut EvalState,
-    ) -> bool {
+    ) -> Option<bool> {
         let Some(CompiledList::Cidrs(nets)) = self.data.lists.get(list) else {
-            return false;
+            return None;
         };
-        if !in_nets(nets, state.client_ip) {
-            return false;
+        if !in_nets(nets, state.client_ip) || !req.headers.contains_key(header) {
+            return None;
         }
-        let mut values = req.headers.get_all(header).iter();
-        let (Some(v), None) = (values.next(), values.next()) else {
-            return req.headers.contains_key(header);
-        };
-        if let Some(ip) = v
-            .to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
+        // Split as bytes: what is left of the client must not spoil the whole value.
+        let entries = req
+            .headers
+            .get_all(header)
+            .iter()
+            .rev()
+            .flat_map(|v| v.as_bytes().rsplit(|b| *b == b','));
+        let (mut named, mut stopped) = (None, false);
+        for entry in entries {
+            let Some(ip) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            else {
+                stopped = true;
+                break;
+            };
+            let ip = ip.to_canonical();
+            named = Some(ip);
+            if !in_nets(nets, ip) {
+                break;
+            }
+        }
+        if let Some(ip) = named {
             state.client_ip = ip;
         }
-        true
+        Some(stopped)
     }
 }
 

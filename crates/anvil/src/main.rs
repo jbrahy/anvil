@@ -934,6 +934,9 @@ fn main() -> ExitCode {
             if let Some(pay) = &decision.payment {
                 say!("payment: x402 {} USD", pay.price);
             }
+            if decision.real_ip_unusable {
+                say!("note: the real-IP header holds an entry that is not an address");
+            }
             say!("client_ip: {}", decision.client_ip);
             if let Some(cert) = policy.certificate_for(&listener, &host) {
                 say!("certificate: {cert}");
