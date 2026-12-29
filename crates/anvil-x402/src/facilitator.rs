@@ -7,7 +7,7 @@ use crate::cdp::Jwt;
 use crate::types::{PaymentRequirements, SettleResponse, VerifyResponse};
 use anvil_capacity::Held;
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Uri, header::AUTHORIZATION};
+use http::{HeaderMap, HeaderValue, Method, Request, Uri, header::AUTHORIZATION};
 use http_body_util::{BodyExt, Full};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::Client;
@@ -118,9 +118,94 @@ fn build_client(tls: &TlsConnector, connect_timeout: Duration) -> HttpClient {
         })
 }
 
-pub struct Facilitator {
+/// Why [`HttpsClient::post`] has no answer. Fixed text only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpError {
+    Timeout,
+    /// Could not connect, handshake or exchange HTTP.
+    Transport,
+    /// A non-2xx status or an oversized body.
+    Bad,
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "https call timed out",
+            Self::Transport => "https connection failed",
+            Self::Bad => "https server returned an unusable response",
+        })
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+/// The https client of this crate and of the payment helper: pooled connections, a bound on
+/// each connect, on each call and on the size of each answer.
+pub struct HttpsClient {
     client: HttpClient,
     tls: TlsConnector,
+}
+
+impl fmt::Debug for HttpsClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HttpsClient { .. }")
+    }
+}
+
+impl HttpsClient {
+    /// `roots` is the set of trusted CAs, normally `system_roots()`. `connect_timeout` bounds
+    /// each new connection's TCP connect plus TLS handshake.
+    pub fn new(roots: RootCertStore, connect_timeout: Duration) -> Result<HttpsClient, String> {
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "TLS protocol setup failed".to_owned())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let tls = TlsConnector::from(Arc::new(tls));
+        let client = build_client(&tls, connect_timeout);
+        Ok(HttpsClient { client, tls })
+    }
+
+    /// Replaces the bound on each new connection; pooled connections are dropped.
+    fn set_connect_timeout(&mut self, timeout: Duration) {
+        self.client = build_client(&self.tls, timeout);
+    }
+
+    /// One POST: the body of a 2xx answer of at most `max_bytes`, all within `timeout`.
+    pub async fn post(
+        &self,
+        url: Uri,
+        headers: HeaderMap,
+        body: Vec<u8>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, HttpError> {
+        let mut request = Request::new(Full::new(Bytes::from(body)));
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = url;
+        *request.headers_mut() = headers;
+        let exchange = async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| HttpError::Transport)?;
+            if !response.status().is_success() {
+                return Err(HttpError::Bad);
+            }
+            read_capped(response.into_body(), max_bytes).await
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| HttpError::Timeout)?
+    }
+}
+
+pub struct Facilitator {
+    https: HttpsClient,
     base: String,
     jwt: Option<Jwt>,
     permits: Arc<Semaphore>,
@@ -162,18 +247,8 @@ impl Facilitator {
                 Some(jwt?)
             }
         };
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| "TLS protocol setup failed".to_owned())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let tls = TlsConnector::from(Arc::new(tls));
-        let client = build_client(&tls, CONNECT_TIMEOUT);
         Ok(Facilitator {
-            client,
-            tls,
+            https: HttpsClient::new(roots, CONNECT_TIMEOUT)?,
             base: cfg.url.trim_end_matches('/').to_owned(),
             jwt,
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
@@ -201,7 +276,7 @@ impl Facilitator {
     /// Overrides the bound on each new connection's TCP connect plus TLS handshake.
     #[must_use]
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Facilitator {
-        self.client = build_client(&self.tls, timeout);
+        self.https.set_connect_timeout(timeout);
         self
     }
 
@@ -268,12 +343,11 @@ impl Facilitator {
         }))
         .map_err(|_| FacError::Bad)?;
         let uri: Uri = url.parse().map_err(|_| FacError::Bad)?;
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri(uri.clone())
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|_| FacError::Bad)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         if let Some(jwt) = &self.jwt {
             let token = jwt
                 .sign("POST", &uri, SystemTime::now())
@@ -281,22 +355,17 @@ impl Facilitator {
             let mut value =
                 HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| FacError::Bad)?;
             value.set_sensitive(true);
-            request.headers_mut().insert(AUTHORIZATION, value);
+            headers.insert(AUTHORIZATION, value);
         }
-        let exchange = async {
-            let response = self
-                .client
-                .request(request)
-                .await
-                .map_err(|_| FacError::Transport)?;
-            if !response.status().is_success() {
-                return Err(FacError::Bad);
-            }
-            read_capped(response.into_body()).await
-        };
-        let bytes = tokio::time::timeout(timeout, exchange)
+        let bytes = self
+            .https
+            .post(uri, headers, body, timeout, MAX_RESPONSE_BYTES)
             .await
-            .map_err(|_| FacError::Timeout)??;
+            .map_err(|e| match e {
+                HttpError::Timeout => FacError::Timeout,
+                HttpError::Transport => FacError::Transport,
+                HttpError::Bad => FacError::Bad,
+            })?;
         serde_json::from_slice(&bytes).map_err(|_| FacError::Bad)
     }
 }
@@ -320,14 +389,17 @@ fn clean_text(text: &mut String) {
     text.truncate(MAX_FIELD_BYTES);
 }
 
-/// Reads at most `MAX_RESPONSE_BYTES`; anything longer is `Bad`.
-async fn read_capped(mut body: hyper::body::Incoming) -> Result<Vec<u8>, FacError> {
+/// Reads at most `max_bytes`; anything longer is `Bad`.
+async fn read_capped(
+    mut body: hyper::body::Incoming,
+    max_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
     let mut out = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| FacError::Transport)?;
+        let frame = frame.map_err(|_| HttpError::Transport)?;
         if let Some(data) = frame.data_ref() {
-            if out.len() + data.len() > MAX_RESPONSE_BYTES {
-                return Err(FacError::Bad);
+            if out.len() + data.len() > max_bytes {
+                return Err(HttpError::Bad);
             }
             out.extend_from_slice(data);
         }
