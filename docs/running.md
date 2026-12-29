@@ -5241,14 +5241,18 @@ watch and repair it.
 - The path is absolute, has no `..` and names the socket itself.
 - The socket needs a directory of its own. It may not sit directly in `/`, `/run`, `/var/run`,
   `/tmp`, `/var/tmp`, `/etc`, `/root`, `/home`, `/var`, `/opt`, `/srv`, `/usr` or `$HOME`, since
-  anybody who can write there can put a socket of their own in its place, and it may not be inside
-  the directory of `admin_socket`.
+  anybody who can write there can put a socket of their own in its place. Nor may anybody at all
+  be able to write the directory (`/dev/shm`, `/run/lock`), and a path that is a link is judged by
+  where it leads too. Neither it nor `admin_socket` may be in or beneath the other's directory.
+- The path is at most 107 bytes long on Linux and 103 on macOS, the most a socket address holds.
 - `auth` is `"none"`.
 - The directory must exist when anvil starts. The socket need not: while nobody answers there, a
   payment is refused at verify (`facilitator_error`) and pages that cost nothing are served as
   usual. A helper that goes away between verify and settle leaves the payment
   [pending](#what-a-client-gets-while-a-payment-is-pending): when the customer asks again, anvil
-  sends the same payment again.
+  sends the same payment again. A customer who asks again only after the authorization is too old
+  to be collected is not charged, but is answered "pending" for the same page until its
+  `validBefore` plus 600 seconds (about 11 minutes at the default).
 - To this socket, and to no `https` facilitator, anvil also sends `anvil-instance`: 16 random
   bytes in hex, made once by each anvil process, kept across reloads and never logged. `anvil-pay`
   answers a payment it has collected with success again only to the process that first asked, so

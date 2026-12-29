@@ -61,18 +61,29 @@ fn main() -> ExitCode {
         the_helper_restarts_and_paid_pages_return,
         the_helper_down_refuses_and_free_pages_work,
         an_outside_facilitator_gets_no_instance_header,
+        the_runner_refuses_what_it_cannot_do,
     ];
-    // The harness's arguments: names to run; its options are of no use here.
+    // The harness's arguments: names to run, and the options that change nothing here. Any
+    // other would run tests that were not asked for, so it stops the run.
     let mut names = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--test-threads" {
-            args.next();
-        } else if !arg.starts_with('-') {
-            names.push(arg);
+        match arg.as_str() {
+            "--nocapture" | "--include-ignored" | "-q" | "--quiet" => {}
+            "--test-threads" => drop(args.next()),
+            a if a.starts_with("--test-threads=") => {}
+            a if a.starts_with('-') => {
+                eprintln!("error: this test target does not know the option {a}");
+                return ExitCode::FAILURE;
+            }
+            _ => names.push(arg),
         }
     }
     let wanted = |name: &str| names.is_empty() || names.iter().any(|n| name.contains(n.as_str()));
+    if !all.iter().any(|(name, _)| wanted(name)) {
+        eprintln!("error: no test here is named like {names:?}");
+        return ExitCode::FAILURE;
+    }
     let (mut passed, mut failed) = (0, 0);
     for (name, test) in all.iter().filter(|(name, _)| wanted(name)) {
         let run = || {
@@ -94,6 +105,26 @@ fn main() -> ExitCode {
     let result = if failed == 0 { "ok" } else { "FAILED" };
     println!("\ntest result: {result}. {passed} passed; {failed} failed; 0 ignored");
     ExitCode::from(u8::from(failed != 0))
+}
+
+/// Regression caught: an option of the usual harness passed over, so that other tests run
+/// than the ones asked for, or none, and it says ok.
+async fn the_runner_refuses_what_it_cannot_do() {
+    for args in [
+        &["--skip", "a_bot"][..],
+        &["--format", "json"],
+        &["--list"],
+        &["--ignored"],
+        &["no_test_has_this_name"],
+    ] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(args).env_remove(HELPER);
+        let done = spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+        let done = done.wait_with_output().unwrap();
+        assert!(!done.status.success(), "{args:?} was taken");
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(!said.contains("... ok"), "{args:?}: tests ran");
+    }
 }
 
 // ---- the helper and its chain ----

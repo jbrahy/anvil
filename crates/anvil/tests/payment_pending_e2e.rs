@@ -1062,10 +1062,13 @@ async fn a_payment_answered_pending_stays_usable() {
     }
 }
 
-/// **[money]** Regression: a second settle call for an authorization whose first is still
-/// being answered. The payment helper relies on this: of two such calls, one may be told
-/// that nothing was signed while the other signs. Held while the first is out, while it is
-/// pending and asked about again, and across a reload in the middle of either.
+/// **[money]** Regression: an authorization settled a second time while anvil still waits for
+/// an answer about it, or freed by an answer to a later call. The payment helper relies on
+/// this: of two calls for one authorization, one may be told that nothing was signed while the
+/// other signs. Calls can overlap: after anvil's timeout or a cut connection the helper may
+/// still be at the first when a returning customer makes anvil ask. Only the first call can
+/// release the claim. Held while the first is out, while it is pending and asked about again,
+/// and across a reload in the middle of either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_settle_at_a_time_for_an_authorization() {
     for proto in PROTOS {

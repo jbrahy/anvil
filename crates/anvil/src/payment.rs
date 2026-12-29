@@ -1282,15 +1282,17 @@ mod tests {
         let engine = include_str!("../../anvil-pay/src/engine.rs");
         let module = engine.split_once("pub mod reason {").map(|m| m.1);
         let module = module.and_then(|m| m.split_once("\n}\n")).map(|m| m.0);
+        // By declaration, not by line: a long one is written over two.
         let written: std::collections::BTreeSet<&str> = module
             .expect("the reasons")
-            .lines()
-            .filter_map(|l| {
-                l.trim()
-                    .strip_prefix("pub const ")?
-                    .split_once(": &str = \"")
+            .split("pub const ")
+            .skip(1)
+            .map(|one| one.split_once(';').expect("a whole declaration").0)
+            .filter(|one| !one.starts_with("NOTHING_SIGNED"))
+            .map(|one| {
+                assert!(one.contains(": &str ="), "not a reason: {one}");
+                one.split('"').nth(1).expect("its text")
             })
-            .filter_map(|(_, value)| value.strip_suffix("\";"))
             .collect();
         let listed = [PENDING, NONCE_USED, TRANSACTION_FAILED, ALREADY_USED];
         let listed = NOTHING_SIGNED.into_iter().chain(listed).collect();

@@ -1603,6 +1603,84 @@ fn x402_unix_facilitator_paths_that_are_refused() {
     }
 }
 
+/// A directory under the target directory with this mode.
+fn dir_with(mode: u32) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("")
+        .rand_bytes(3)
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    dir
+}
+
+/// Regression caught: a path the kernel cannot hold in a socket address, taken: anvil would
+/// start and then never reach the helper.
+#[test]
+fn x402_unix_facilitator_path_too_long_for_a_socket() {
+    let most = if cfg!(target_os = "linux") { 107 } else { 103 };
+    let of = |length: usize| format!("/run/pay/{}", "s".repeat(length - "/run/pay/".len()));
+    // The platform's own limit, as the standard library applies it.
+    let fits = |p: &str| std::os::unix::net::SocketAddr::from_pathname(p).is_ok();
+    assert!(fits(&of(most)) && !fits(&of(most + 1)));
+    assert_eq!(
+        x402_at(&format!("unix:{}", of(most)), ""),
+        Vec::<String>::new()
+    );
+    let e = x402_at(&format!("unix:{}", of(most + 1)), "");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains(&format!("{most} bytes")), "{e:?}");
+}
+
+/// Regression caught: a directory anybody can write, such as `/dev/shm` or `/run/lock`,
+/// where anybody can listen in the helper's place and be believed.
+#[test]
+fn x402_unix_facilitator_in_a_directory_anybody_can_write_is_refused() {
+    let open = dir_with(0o1777);
+    let e = x402_at(&format!("unix:{}/s", open.path().display()), "");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert!(e[0].contains("anybody can write"), "{e:?}");
+    let own = dir_with(0o770);
+    let url = format!("unix:{}/s", own.path().display());
+    assert_eq!(x402_at(&url, ""), Vec::<String>::new());
+}
+
+/// Regression caught: a link in a directory of its own that leads to a socket anybody can
+/// replace, there already or not.
+#[test]
+fn x402_unix_facilitator_link_is_judged_by_where_it_leads() {
+    let own = dir_with(0o700);
+    let open = dir_with(0o777);
+    let link = own.path().join("s");
+    for target in [open.path().join("s"), PathBuf::from("/tmp/anvil-no-such")] {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let e = x402_at(&format!("unix:{}", link.display()), "");
+        assert_eq!(e.len(), 1, "{target:?}: {e:?}");
+        assert!(e[0].contains("socket"), "{e:?}");
+    }
+}
+
+/// Regression caught: the admin socket in or beneath the helper's directory, which anvil is
+/// then let connect to as part of the helper's, and shares with another user.
+#[test]
+fn x402_admin_socket_beneath_the_helpers_directory_is_refused() {
+    let dir = dir_with(0o700);
+    let at = dir.path().display();
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    for admin in ["a", "a/b"] {
+        let _ = std::fs::create_dir(dir.path().join(admin));
+        let section = X402_OK.replace("https://facilitator.invalid", &format!("unix:{at}/s"));
+        let src = format!(
+            "[global]\nadmin_socket = \"{at}/{admin}/c\"\n{}",
+            x402_src(&section, X402_RULE)
+        );
+        let e = errs(&src);
+        assert_eq!(e.len(), 1, "{admin}: {e:?}");
+        assert!(e[0].message.contains("admin_socket"), "{e:?}");
+    }
+}
+
 /// Regression caught: a key that signs for one web host set up for a socket, and a start
 /// that only then fails.
 #[test]
@@ -1622,7 +1700,7 @@ fn x402_unix_facilitator_beside_the_admin_socket_is_refused() {
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let dir = dir.path().display();
-    for socket in ["pay.sock", "pay/pay.sock"] {
+    for socket in ["p", "q/p"] {
         let section = X402_OK.replace(
             "https://facilitator.invalid",
             &format!("unix:{dir}/{socket}"),

@@ -693,7 +693,7 @@ impl Compiler<'_> {
                     let why = "a unix: facilitator takes auth = \"none\" only";
                     self.err(ctx, why.to_string());
                 }
-                if let Some(why) = socket_dir_problem(socket, &self.loaded.config) {
+                if let Some(why) = socket_problem(socket, &self.loaded.config) {
                     self.err(ctx, format!("facilitator {:?}: {why}", x.facilitator));
                 }
             }
@@ -2226,23 +2226,60 @@ fn acme_dns(a: &anvil_config::schema::Acme, msgs: &mut Vec<String>) {
     }
 }
 
-/// Why the directory of a payment helper's `socket` will not do.
-fn socket_dir_problem(socket: &Path, config: &Config) -> Option<String> {
-    let dir = socket.parent()?;
-    let own = "give the payment helper's socket a directory of its own, such as /run/anvil-pay";
-    if anvil_config::paths::is_shared_socket_dir(dir) {
-        let dir = dir.display();
+/// The bytes a socket's path may have here: `sun_path`, less the NUL that ends it.
+const SOCKET_PATH_MAX: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+/// Why a payment helper's `socket` will not do.
+fn socket_problem(socket: &Path, config: &Config) -> Option<String> {
+    let length = socket.as_os_str().len();
+    if length > SOCKET_PATH_MAX {
         return Some(format!(
-            "the socket's directory {dir} is a shared one: {own}"
+            "the socket path is {length} bytes: a socket path here may have {SOCKET_PATH_MAX} bytes"
         ));
     }
-    // anvil may remove and rename whatever is beneath its admin socket's directory.
+    let own = "give the payment helper's socket a directory of its own, such as /run/anvil-pay";
+    // A link is judged also by where it leads, there or not yet.
+    let mut paths = vec![socket.to_path_buf()];
+    while let Some(last) = paths.last()
+        && let Ok(target) = std::fs::read_link(last)
+    {
+        if paths.len() > 8 {
+            return Some("the socket path is a link that leads round".to_string());
+        }
+        let next = last.parent()?.join(target);
+        paths.push(next);
+    }
+    paths
+        .iter()
+        .find_map(|path| socket_dir_problem(path.parent()?, config))
+        .map(|why| format!("{why}: {own}"))
+}
+
+/// Why `dir` cannot hold a payment helper's socket.
+fn socket_dir_problem(dir: &Path, config: &Config) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let at = dir.display();
+    if anvil_config::paths::is_shared_socket_dir(dir) {
+        return Some(format!("the socket's directory {at} is a shared one"));
+    }
+    // Where anybody can listen in the helper's place. One that is not there yet stops the
+    // start by itself.
+    if std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0) {
+        return Some(format!("anybody can write the socket's directory {at}"));
+    }
+    // anvil may remove and rename whatever is beneath its admin socket's directory, and
+    // connect to whatever is beneath the helper's.
     let admin = config.global.admin_socket.as_deref()?.parent()?;
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    (dir.starts_with(admin) || real(dir).starts_with(real(admin))).then(|| {
-        let admin = admin.display();
-        format!("the socket is inside the admin_socket's directory {admin}: {own}")
-    })
+    let (real_dir, real_admin) = (real(dir), real(admin));
+    let shown = admin.display();
+    if dir.starts_with(admin) || real_dir.starts_with(&real_admin) {
+        return Some(format!(
+            "the socket is inside the admin_socket's directory {shown}"
+        ));
+    }
+    (admin.starts_with(dir) || real_admin.starts_with(&real_dir))
+        .then(|| format!("the admin_socket's directory {shown} is at or beneath the socket's"))
 }
 
 fn valid_https_url(u: &str) -> bool {
