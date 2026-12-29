@@ -108,7 +108,11 @@ struct Shop {
 }
 
 async fn shop() -> Shop {
-    let stand = StandIn::start(2).await;
+    shop_of(2).await
+}
+
+async fn shop_of(providers: usize) -> Shop {
+    let stand = StandIn::start(providers).await;
     let payer = Payer::new(7);
     let dir = dir();
     stand.state().tokens.insert(payer.address, 100 * PRICE);
@@ -221,6 +225,23 @@ impl Shop {
         .await;
         named(&call.await.unwrap(), None);
     }
+}
+
+/// The lines a test's own scenario logs: the test runs itself again and reads them. `None`
+/// in that second run, which is the one that plays the scenario.
+fn logged(test: &str) -> Option<String> {
+    const INNER: &str = "ANVIL_PAY_TEST_LINES";
+    if std::env::var_os(INNER).is_some() {
+        return None;
+    }
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture"])
+        .env(INNER, "1")
+        .output()
+        .unwrap();
+    let lines = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(run.status.success(), "{lines}");
+    Some(lines)
 }
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -442,7 +463,7 @@ async fn replacements_stop_at_the_cap() {
 async fn an_expired_one_is_cancelled_and_sales_resume() {
     let shop = shop().await;
     let engine = shop.engine(quick()).await;
-    let (paid, valid_before) = brief(&shop.payer, 1, 8);
+    let (paid, valid_before) = brief(&shop.payer, 1, 12);
     let call = start(&engine, paid.clone(), ANVIL);
     until("sent", || shop.pool().len() == 1).await;
     // Still in its time: nothing is cancelled.
@@ -526,7 +547,7 @@ async fn later_numbers_wait_for_the_first() {
 async fn a_revert_is_judged_by_when_it_was_mined() {
     let shop = shop().await;
     let engine = shop.engine(quick()).await;
-    let (paid, valid_before) = brief(&shop.payer, 1, 8);
+    let (paid, valid_before) = brief(&shop.payer, 1, 12);
     for provider in [0, 1] {
         shop.stand.fault(provider, |f| {
             f.say("eth_getTransactionReceipt", json!("none"));
@@ -571,6 +592,11 @@ async fn following_up_asks_little() {
 /// payment looked at before its block is final.
 #[tokio::test]
 async fn a_payment_gone_after_finality_is_reported() {
+    if let Some(lines) = logged("a_payment_gone_after_finality_is_reported") {
+        let line = "ERROR a payment is gone from the chain: payer 0x";
+        assert_eq!(lines.matches(line).count(), 1, "{lines}");
+        return;
+    }
     let shop = shop().await;
     let engine = shop.engine(quick()).await;
     shop.sells(&engine, 1).await;
@@ -703,7 +729,7 @@ async fn what_expired_while_down_is_cancelled_at_the_start() {
         shop.stand.fault(provider, |f| f.refuse_sends = true);
     }
     let engine = shop.engine(quick()).await;
-    let (paid, valid_before) = brief(&shop.payer, 1, 8);
+    let (paid, valid_before) = brief(&shop.payer, 1, 12);
     named(&ask(&engine, &paid).await, Some(reason::PENDING));
     drop(engine);
     until("expired", || now() > valid_before).await;
@@ -800,7 +826,7 @@ async fn a_follow_up_that_panics_stops_new_payments() {
     let shop = shop().await;
     let engine = shop.engine(quick()).await;
     engine.crash_follower();
-    sleep(Duration::from_millis(500)).await;
+    until("halted", || engine.halted()).await;
     unsigned(
         &ask(&engine, &pay(&shop.payer, 1)).await,
         reason::UNAVAILABLE,
@@ -831,13 +857,7 @@ async fn a_panic_in_a_follow_up_write_stops_new_payments() {
         .engine_with(once, |_| {}, |journal| journal.sabotage(0, Sabotage::Panic))
         .await;
     engine.started().await.unwrap();
-    until("looked", || {
-        let methods = shop.stand.asked(0);
-        methods.iter().any(|m| m == "eth_getBlockByNumber")
-            && shop.stand.params(0).iter().any(|p| p[0] == "finalized")
-    })
-    .await;
-    sleep(Duration::from_secs(1)).await;
+    until("halted", || engine.halted()).await;
     unsigned(
         &ask(&engine, &pay(&shop.payer, 2)).await,
         reason::UNAVAILABLE,
@@ -848,6 +868,13 @@ async fn a_panic_in_a_follow_up_write_stops_new_payments() {
 /// the wallet ahead of the journal, and signs a number already used.
 #[tokio::test]
 async fn providers_that_differ_on_the_number_hold_the_start() {
+    if let Some(lines) = logged("providers_that_differ_on_the_number_hold_the_start") {
+        assert!(
+            lines.contains("127.0.0.1 has 1, localhost has 5"),
+            "{lines}"
+        );
+        return;
+    }
     let shop = shop().await;
     let engine = shop.engine(quick()).await;
     shop.sells(&engine, 1).await;
@@ -942,4 +969,378 @@ async fn a_failed_payment_collected_after_all_is_noticed() {
     assert_eq!(shop.holds(SHOP), PRICE);
     until("looked at", || shop.journal().unchecked().count() == 0).await;
     assert_eq!(shop.kept(1).there, Some(false));
+}
+
+/// The block of the one sale is dropped, and blocks go on without it.
+fn drop_the_sale(shop: &Shop, sale: Hash) {
+    let mut chain = shop.stand.state();
+    chain.reorg(sale, shop.wallet());
+    finalize(&mut chain);
+}
+
+/// A new block, final, and made well after anything recorded so far.
+fn finalize(chain: &mut common::chain::State) {
+    chain.mine();
+    let head = chain.head;
+    chain.finalized = head;
+    chain.times.insert(head, now() + 120);
+}
+
+/// Regression caught: a dropped payment written off before anything else is sold, so that
+/// its bytes are gone and every later number waits for good.
+#[tokio::test]
+async fn a_dropped_block_with_no_sale_after_is_sent_again_and_sales_go_on() {
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    shop.sells(&engine, 1).await;
+    let first = shop.kept(1).end.unwrap().hash;
+    {
+        let mut chain = shop.stand.state();
+        chain.reorg(first, shop.wallet());
+        // Kept out of the next block, so that the final look finds it missing.
+        chain.base_fee = 40_000_000;
+        finalize(&mut chain);
+    }
+    until("sent again", || shop.pool().iter().any(|t| t.hash == first)).await;
+    assert_eq!(shop.kept(1).there, None);
+    shop.stand.state().base_fee = 5_000_000;
+    finalize(&mut shop.stand.state());
+    until("looked at", || shop.journal().unchecked().count() == 0).await;
+    assert_eq!(shop.kept(1).there, Some(true));
+    shop.sells(&engine, 2).await;
+    assert_eq!((shop.holds(SHOP), shop.mined()), (2 * PRICE, 2));
+}
+
+/// Regression caught: the dropped payment forgotten by a restart, also a second one.
+#[tokio::test]
+async fn a_dropped_block_is_sent_again_after_restarts() {
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    shop.sells(&engine, 1).await;
+    let first = shop.kept(1).end.unwrap().hash;
+    drop(engine);
+    drop_the_sale(&shop, first);
+    for _ in 0..2 {
+        shop.stand.state().pool.clear();
+        let engine = shop.engine(quick()).await;
+        until("sent again", || shop.pool().iter().any(|t| t.hash == first)).await;
+        drop(engine);
+    }
+    let engine = shop.engine(quick()).await;
+    shop.sells(&engine, 2).await;
+    assert_eq!((shop.holds(SHOP), shop.mined()), (2 * PRICE, 2));
+}
+
+/// Regression caught: one provider of three, quick and stuck, holding the count down, so
+/// that nothing is replaced.
+#[tokio::test]
+async fn one_frozen_provider_of_three_does_not_hold_the_count() {
+    let shop = shop_of(3).await;
+    let engine = shop.engine(replacing(3, 3600)).await;
+    shop.sells(&engine, 1).await;
+    shop.stand
+        .fault(0, |f| f.say("eth_getTransactionCount", json!("0x0")));
+    for provider in [1, 2] {
+        shop.stand
+            .fault(provider, |f| f.delay = Duration::from_millis(50));
+    }
+    let call = start(&engine, pay(&shop.payer, 2), ANVIL);
+    until("replaced", || shop.sent(2) >= 2).await;
+    call.await.unwrap();
+    shop.stand.mine();
+    shop.ended(2, Outcome::Paid).await;
+}
+
+/// Regression caught: a payment mined while the count lags left open for ever, though its
+/// receipt was just read.
+#[tokio::test]
+async fn a_mined_one_is_recorded_when_the_count_lags() {
+    let shop = shop().await;
+    for provider in [0, 1] {
+        shop.stand
+            .fault(provider, |f| f.say("eth_getTransactionCount", json!("0x0")));
+    }
+    let engine = shop.engine(replacing(3, 3600)).await;
+    let call = start(&engine, pay(&shop.payer, 1), ANVIL);
+    named(&call.await.unwrap(), Some(reason::PENDING));
+    shop.stand.mine();
+    shop.ended(1, Outcome::Paid).await;
+}
+
+/// Regression caught: a number another program took holding all sales for good; or the
+/// payment given up while it could still be collected, or before that is final.
+#[tokio::test]
+async fn a_number_another_program_used_is_given_up_once_expired_and_final() {
+    let test = "a_number_another_program_used_is_given_up_once_expired_and_final";
+    if let Some(lines) = logged(test) {
+        assert!(lines.contains("another program used the key"), "{lines}");
+        return;
+    }
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    let (paid, valid_before) = brief(&shop.payer, 1, 12);
+    let call = start(&engine, paid, ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    {
+        let mut chain = shop.stand.state();
+        chain.pool.clear();
+        chain.numbers.insert(shop.wallet(), 1);
+    }
+    call.await.unwrap();
+    until("expired", || now() > valid_before).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(shop.journal().open().count(), 1, "not final yet");
+    shop.stand.state().finalized = 1_000_000;
+    let kept = shop.ended(1, Outcome::Cancelled).await;
+    assert_eq!(kept.end.unwrap().cost, 0);
+    shop.sells(&engine, 2).await;
+}
+
+/// Regression caught: sales stopping and resuming with nothing in the log, or a line at
+/// every round.
+#[tokio::test]
+async fn sales_stopping_and_resuming_are_logged_once() {
+    if let Some(lines) = logged("sales_stopping_and_resuming_are_logged_once") {
+        let stopped = "WARN new payments are refused";
+        assert_eq!(lines.matches(stopped).count(), 1, "{lines}");
+        assert!(lines.contains("since unix time "), "{lines}");
+        assert_eq!(
+            lines.matches("new payments are taken again").count(),
+            1,
+            "{lines}"
+        );
+        return;
+    }
+    let shop = shop().await;
+    let engine = shop.engine(replacing(1, 3600)).await;
+    let call = start(&engine, pay(&shop.payer, 1), ANVIL);
+    until("replaced", || shop.sent(1) >= 2).await;
+    sleep(Duration::from_millis(500)).await;
+    shop.stand.mine();
+    shop.ended(1, Outcome::Paid).await;
+    sleep(Duration::from_millis(500)).await;
+    call.await.unwrap();
+}
+
+fn times_asked(shop: &Shop, method: &str) -> usize {
+    shop.stand.asked(0).iter().filter(|m| *m == method).count()
+}
+
+/// Regression caught: fees asked for at every round for one expired with no cancel that
+/// fits, for as long as that lasts.
+#[tokio::test]
+async fn no_fee_reading_at_every_round_when_no_cancel_fits() {
+    let shop = shop().await;
+    let slow = Timing {
+        tick: Duration::from_secs(1),
+        ..quick()
+    };
+    let engine = shop.engine(slow).await;
+    let (paid, valid_before) = brief(&shop.payer, 1, 12);
+    let call = start(&engine, paid, ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    // More than twice the cap: nothing fits, a cancel neither.
+    shop.stand.state().l1_fee = 10_000_000_000_000;
+    call.await.unwrap();
+    until("expired", || now() > valid_before).await;
+    let rounds = times_asked(&shop, "eth_getTransactionCount");
+    let fees = times_asked(&shop, "eth_maxPriorityFeePerGas");
+    until("ten rounds", || {
+        times_asked(&shop, "eth_getTransactionCount") >= rounds + 10
+    })
+    .await;
+    let asked = times_asked(&shop, "eth_maxPriorityFeePerGas") - fees;
+    assert!(asked <= 3, "{asked}");
+}
+
+/// Regression caught: the first sixteen waiting for agreement being all that is ever looked
+/// at once final.
+#[tokio::test]
+async fn sixteen_undecided_do_not_starve_the_rest() {
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    shop.stand.mine_every(Duration::from_millis(100));
+    // No more than may be open at once, then one with the last number.
+    let calls: Vec<_> = (1..=16)
+        .map(|n| start(&engine, pay(&shop.payer, n), ANVIL))
+        .collect();
+    for call in calls {
+        named(&call.await.unwrap(), None);
+    }
+    shop.sells(&engine, 17).await;
+    drop(engine);
+    let state = shop.journal();
+    let kept: Vec<Payment> = (1..=17).map(|n| shop.kept(n)).collect();
+    assert_eq!(state.unchecked().count(), 17);
+    for provider in [0, 1] {
+        let undecided = kept.iter().filter(|p| p.number < 16);
+        shop.stand.fault(provider, |f| {
+            f.deaf = undecided.map(|p| p.end.unwrap().hash).collect();
+        });
+    }
+    finalize(&mut shop.stand.state());
+    let _engine = shop.engine(quick()).await;
+    until("the last is looked at", || {
+        shop.journal().unchecked().count() == 16
+    })
+    .await;
+}
+
+/// Regression caught: a cancel or revert dropped with its block told as a payment lost.
+#[tokio::test]
+async fn a_vanished_cancel_is_not_a_payment_gone() {
+    if let Some(lines) = logged("a_vanished_cancel_is_not_a_payment_gone") {
+        assert!(!lines.contains("payment is gone"), "{lines}");
+        return;
+    }
+    let shop = shop().await;
+    let engine = shop.engine(replacing(3, 1)).await;
+    let call = start(&engine, pay(&shop.payer, 1), ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    shop.stand.state().base_fee = 40_000_000;
+    let cancel = shop.cancel_sent().await;
+    shop.stand.mine();
+    shop.ended(1, Outcome::Cancelled).await;
+    call.await.unwrap();
+    {
+        let mut chain = shop.stand.state();
+        chain.forget(cancel.hash);
+        finalize(&mut chain);
+    }
+    until("looked at", || shop.journal().unchecked().count() == 0).await;
+    assert_eq!(shop.kept(1).there, Some(false));
+}
+
+/// Regression caught: a transaction that fell out of the pools while no higher fee fits not
+/// sent again until the cancel, a minute later.
+#[tokio::test]
+async fn the_same_bytes_go_again_while_waiting_to_cancel() {
+    let shop = shop().await;
+    let engine = shop.engine(replacing(3, 3600)).await;
+    let call = start(&engine, pay(&shop.payer, 1), ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    let first = shop.pool()[0].hash;
+    {
+        let mut chain = shop.stand.state();
+        chain.base_fee = 40_000_000;
+        chain.pool.clear();
+    }
+    until("sent again", || shop.pool().iter().any(|t| t.hash == first)).await;
+    assert_eq!(shop.sent(1), 1);
+    call.await.unwrap();
+}
+
+/// Regression caught: a journal that failed still having recorded bytes sent to fill a gap.
+#[tokio::test]
+async fn a_failed_journal_fills_no_gap() {
+    let shop = shop().await;
+    let once = Timing {
+        final_every: NEVER,
+        ..replacing(1, 3600)
+    };
+    // Written: the first payment, its end, the second. Not: its replacement.
+    let engine = shop
+        .engine_with(once, |_| {}, |journal| journal.sabotage(3, Sabotage::Fail))
+        .await;
+    engine.started().await.unwrap();
+    shop.sells(&engine, 1).await;
+    let first = shop.kept(1).end.unwrap().hash;
+    let call = start(&engine, pay(&shop.payer, 2), ANVIL);
+    until("halted", || engine.halted()).await;
+    call.await.unwrap();
+    shop.stand.state().reorg(first, shop.wallet());
+    let rounds = times_asked(&shop, "eth_getTransactionCount");
+    until("rounds", || {
+        times_asked(&shop, "eth_getTransactionCount") >= rounds + 25
+    })
+    .await;
+    assert!(shop.pool().iter().all(|t| t.hash != first));
+}
+
+/// Regression caught: a cancel priced past twice the cap when fees are high.
+#[tokio::test]
+async fn a_cancel_stops_at_twice_the_cap() {
+    let shop = shop().await;
+    let engine = shop.engine(replacing(3, 0)).await;
+    let cap = shop.stand.config().max_fee_per_payment;
+    let call = start(&engine, pay(&shop.payer, 1), ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    // Twice this would be far over; this itself fits a cancel.
+    shop.stand.state().base_fee = 400_000_000;
+    let cancel = shop.cancel_sent().await;
+    let most = 21_000 * cancel.max_fee + EXTRA;
+    assert!(most > cap && most <= 2 * cap, "{most}");
+    call.await.unwrap();
+}
+
+/// Regression caught: a payment given up while its authorization could still be collected.
+#[tokio::test]
+async fn a_taken_number_is_not_given_up_before_expiry() {
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    let call = start(&engine, pay(&shop.payer, 1), ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    {
+        let mut chain = shop.stand.state();
+        chain.pool.clear();
+        chain.numbers.insert(shop.wallet(), 1);
+        finalize(&mut chain);
+    }
+    call.await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(shop.journal().open().count(), 1);
+}
+
+/// Regression caught: no word on a receipt taken for none, and a payment that was made
+/// recorded as not made with it.
+#[tokio::test]
+async fn no_word_on_a_receipt_gives_nothing_up() {
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    let (paid, valid_before) = brief(&shop.payer, 1, 12);
+    let call = start(&engine, paid, ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    let hash = shop.pool()[0].hash;
+    for provider in [0, 1] {
+        shop.stand
+            .fault(provider, |f| f.deaf = [hash].into_iter().collect());
+    }
+    shop.stand.mine();
+    finalize(&mut shop.stand.state());
+    call.await.unwrap();
+    until("expired", || now() > valid_before).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(shop.journal().open().count(), 1);
+    shop.stand.heal();
+    shop.ended(1, Outcome::Paid).await;
+}
+
+/// Regression caught: a payer who was charged by another transaction told of as not charged.
+#[tokio::test]
+async fn a_given_up_payment_that_was_collected_says_so() {
+    let test = "a_given_up_payment_that_was_collected_says_so";
+    if let Some(lines) = logged(test) {
+        assert!(
+            lines.contains("was collected by another transaction"),
+            "{lines}"
+        );
+        return;
+    }
+    let shop = shop().await;
+    let engine = shop.engine(quick()).await;
+    let (paid, _) = brief(&shop.payer, 1, 12);
+    let call = start(&engine, paid, ANVIL);
+    until("sent", || shop.pool().len() == 1).await;
+    let nonce = shop.journal().open().next().unwrap().auth.nonce;
+    {
+        let mut chain = shop.stand.state();
+        chain.pool.clear();
+        chain.numbers.insert(shop.wallet(), 1);
+        chain.used.insert((shop.payer.address, nonce));
+        finalize(&mut chain);
+        chain.finalized = 1_000_000;
+    }
+    call.await.unwrap();
+    shop.ended(1, Outcome::UsedElsewhere).await;
+    shop.sells(&engine, 2).await;
 }

@@ -232,6 +232,13 @@ impl Engine {
         Engine::build(config, chain, key, journal, state, true, timing)
     }
 
+    /// For the tests: whether nothing more is signed until a restart.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn halted(&self) -> bool {
+        self.inner.sender.book().0.halted
+    }
+
     /// For the tests: the follow-up panics at its next round.
     #[cfg(debug_assertions)]
     #[doc(hidden)]

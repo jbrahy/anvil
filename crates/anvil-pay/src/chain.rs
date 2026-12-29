@@ -378,33 +378,52 @@ impl Chain {
         Err(self.failed(&answered))
     }
 
-    /// How far the wallet's mined transactions go: enough providers have it that far, and one
-    /// behind only delays.
+    /// How far the wallet's mined transactions go.
     pub async fn mined(&self, wallet: Address) -> Result<u64, ChainError> {
-        let call = |provider: Provider| async move {
-            let params = json!([wallet.to_string(), "latest"]);
-            let count = provider.result("eth_getTransactionCount", params).await?;
-            u64::try_from(rpc::quantity(&count)?).ok()
-        };
-        self.safer(call, u64::min).await
+        self.reached(wallet, "latest").await
     }
 
-    /// The lowest and the highest of what all that answer have the wallet at, what waits to be
-    /// mined counted: for a decision that one provider behind must not make.
-    pub async fn counts(&self, wallet: Address) -> Result<(u64, u64), ChainError> {
+    /// The same in the blocks that can no longer change.
+    pub async fn mined_finally(&self, wallet: Address) -> Result<u64, ChainError> {
+        self.reached(wallet, "finalized").await
+    }
+
+    /// Every provider's count of the wallet's transactions, by its host, from all that answer
+    /// in time and no fewer than enough.
+    async fn heard(
+        &self,
+        wallet: Address,
+        at: &'static str,
+    ) -> Result<Vec<(String, u64)>, ChainError> {
         let call = |provider: Provider| async move {
-            let params = json!([wallet.to_string(), "pending"]);
+            let params = json!([wallet.to_string(), at]);
             let count = provider.result("eth_getTransactionCount", params).await?;
-            u64::try_from(rpc::quantity(&count)?).ok()
+            let host = provider.url.host().unwrap_or_default().to_owned();
+            Some((host, u64::try_from(rpc::quantity(&count)?).ok()?))
         };
         let all = self.providers.len();
-        let every = |answers: &[u64]| (answers.len() == all).then(|| answers.to_vec());
-        let answers = self.ask(call, every).await.unwrap_or_else(|some| some);
-        let bounds = answers.iter().min().zip(answers.iter().max());
-        match bounds {
-            Some((&low, &high)) if answers.len() >= self.needed() => Ok((low, high)),
-            _ => Err(ChainError::NoAnswer),
+        let every = |answers: &[(String, u64)]| (answers.len() == all).then(|| answers.to_vec());
+        let mut answers = self.ask(call, every).await.unwrap_or_else(|some| some);
+        if answers.len() < self.needed() {
+            return Err(ChainError::NoAnswer);
         }
+        answers.sort();
+        Ok(answers)
+    }
+
+    /// What each provider has the wallet at, what waits to be mined counted: for a decision
+    /// that one provider behind must not make.
+    pub async fn counts(&self, wallet: Address) -> Result<Vec<(String, u64)>, ChainError> {
+        self.heard(wallet, "pending").await
+    }
+
+    /// The highest count that enough providers have reached, so that neither one behind nor
+    /// one ahead decides.
+    async fn reached(&self, wallet: Address, at: &'static str) -> Result<u64, ChainError> {
+        let heard = self.heard(wallet, at).await?;
+        let mut counts: Vec<u64> = heard.into_iter().map(|(_, count)| count).collect();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(counts[self.needed() - 1])
     }
 
     /// When the block was made, as enough providers have it.

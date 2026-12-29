@@ -276,6 +276,8 @@ pub struct State {
     pub times: HashMap<u64, u64>,
     /// Taken out of the pool by a replacement.
     pub displaced: Vec<Tx>,
+    /// Each wallet's next number as it was after each block.
+    counts_at: HashMap<u64, HashMap<Address, u64>>,
     /// Who paid what in it.
     moved: Vec<(Address, u128)>,
     /// The newest block that holds any, and its transactions.
@@ -395,6 +397,7 @@ impl State {
             let tx = self.pool.remove(at);
             self.execute(tx);
         }
+        self.counts_at.insert(self.head, self.numbers.clone());
     }
 
     /// Puts a replaced transaction back in place of what took its number, as when the block
@@ -523,6 +526,8 @@ pub struct Faults {
     pub slow: HashMap<String, Duration>,
     /// `eth_sendRawTransaction` is refused.
     pub refuse_sends: bool,
+    /// Receipts of these are not answered.
+    pub deaf: HashSet<Hash>,
     /// The answer is not JSON.
     pub garbage: bool,
     /// The true answer, followed by this many spaces.
@@ -566,6 +571,8 @@ pub struct StandIn {
     shared: Arc<Shared>,
     urls: Vec<String>,
     pub roots: RootCertStore,
+    /// The same CA, for a program that reads `SSL_CERT_FILE`.
+    pub ca_pem: String,
 }
 
 /// The loopback names the providers go by: distinct hosts, as the config asks.
@@ -578,7 +585,7 @@ const HOSTS: [(&str, &str); 3] = [
 impl StandIn {
     /// `providers` is 1 to 3.
     pub async fn start(providers: usize) -> StandIn {
-        let (acceptor, roots) = certificate();
+        let (acceptor, roots, ca_pem) = certificate();
         let shared = Arc::new(Shared {
             chain: Mutex::new(State {
                 head: 100,
@@ -607,6 +614,7 @@ impl StandIn {
             shared,
             urls,
             roots,
+            ca_pem,
         }
     }
 
@@ -707,7 +715,7 @@ low_gas_eth = "0.0002"
     }
 }
 
-fn certificate() -> (TlsAcceptor, RootCertStore) {
+fn certificate() -> (TlsAcceptor, RootCertStore, String) {
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
@@ -735,7 +743,7 @@ fn certificate() -> (TlsAcceptor, RootCertStore) {
     .unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca_cert.der().clone()).unwrap();
-    (TlsAcceptor::from(Arc::new(server)), roots)
+    (TlsAcceptor::from(Arc::new(server)), roots, ca_cert.pem())
 }
 
 async fn serve(listener: TcpListener, acceptor: TlsAcceptor, shared: Arc<Shared>, i: usize) {
@@ -846,6 +854,12 @@ fn truth(chain: &mut State, faults: &Faults, method: &str, params: &Value) -> Sa
         "eth_getTransactionCount" => {
             let from = address(&params[0]);
             let mut number = chain.numbers.get(&from).copied().unwrap_or(0);
+            let final_at = chain.finalized;
+            if params[1] == "finalized" && final_at < chain_head {
+                let before = chain.counts_at.keys().filter(|&&b| b <= final_at).max();
+                let counts = before.and_then(|b| chain.counts_at[b].get(&from));
+                number = counts.copied().unwrap_or(0);
+            }
             if params[1] == "pending" {
                 while chain
                     .pool
@@ -865,6 +879,9 @@ fn truth(chain: &mut State, faults: &Faults, method: &str, params: &Value) -> Sa
                 Ok(hash) => Value::String(hex(&hash)),
                 Err(why) => return refusal(why),
             }
+        }
+        "eth_getTransactionReceipt" if faults.deaf.contains(&hash(&params[0])) => {
+            return refusal("try later");
         }
         "eth_getTransactionReceipt" => match chain.receipts.get(&hash(&params[0])) {
             Some((block, receipt)) if *block <= head => receipt.clone(),
