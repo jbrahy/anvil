@@ -265,9 +265,11 @@ name = "anvil-pay"
 version = "0.12.0"
 dependencies = [
  "getrandom 0.4.3",
+ "http",
  "k256",
  "sha3",
  "tempfile",
+ "toml",
  "zeroize",
 ]
 

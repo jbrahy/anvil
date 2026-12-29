@@ -1,0 +1,32 @@
+# anvil-pay: the helper beside anvil that checks and collects its sites' payments.
+# Base Sepolia only, the test network. Check this file with: anvil-pay validate <this file>
+
+network = "eip155:84532"    # Base Sepolia; this version refuses Base itself (8453)
+pay_to = ["0x0000000000000000000000000000000000000001"]   # replace: the only addresses that may be paid
+asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"      # USDC on Base Sepolia
+asset_name = "USDC"         # the token's EIP-712 domain
+asset_version = "2"
+
+# The providers asked about the chain, https only, each on its own host. With two or more, two
+# must agree. An RPC URL often holds an API key: then use rpc_file = "/etc/anvil-pay/rpc"
+# instead, one URL a line, mode 600.
+rpc = ["https://provider-one.example/", "https://provider-two.example/"]
+
+key_file = "/etc/anvil-pay/gas.key"     # made by: anvil-pay new-key <file>
+state_dir = "/var/lib/anvil-pay"        # the journal of payments
+socket = "/run/anvil-pay/pay.sock"      # where anvil asks
+client_user = "anvil"                   # the only user served
+
+# Gas, in ETH. The first two limit what you can lose, the third is when you are warned. None
+# has a default: choose them yourself.
+# A payment cost about 0.0000006 ETH on 2026-12-28.
+
+# The most one payment's transaction may cost. A payment that would cost more is refused.
+# To free a stuck transaction, an empty one may cost up to twice this; it counts in the day.
+max_fee_per_payment_eth = "0.000005"
+# The most spent on gas in one day (UTC); after that payments are refused until the next day.
+# About 800 payments at the cost above.
+max_gas_per_day_eth = "0.0005"
+# When the gas wallet holds less than this, the log warns and `status` fails: fund it.
+# About 300 payments at the cost above.
+low_gas_eth = "0.0002"

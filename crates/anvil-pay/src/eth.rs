@@ -9,6 +9,12 @@ use std::fmt;
 pub struct Address(pub [u8; 20]);
 
 impl Address {
+    /// `0x` and 40 hex digits, in either case, as anvil's config takes them.
+    pub(crate) fn parse(written: &str) -> Option<Address> {
+        let mut address = [0; 20];
+        unhex(written.strip_prefix("0x")?.as_bytes(), &mut address).then_some(Address(address))
+    }
+
     /// The last twenty bytes of the hash of the public key's two coordinates.
     pub(crate) fn of(key: &VerifyingKey) -> Address {
         let hash = keccak(&[&key.to_sec1_point(false).as_bytes()[1..]]);

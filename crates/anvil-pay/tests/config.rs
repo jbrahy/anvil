@@ -1,0 +1,431 @@
+//! The config file. Integration tests, for `CARGO_TARGET_TMPDIR`: nothing is written to the
+//! system's temporary directory.
+
+use anvil_pay::config::{Config, GAS_LIMIT};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+const EXAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/anvil-pay/anvil-pay.toml"
+);
+
+/// A config with every required key and nothing else.
+const GOOD: &str = r#"network = "eip155:84532"
+pay_to = ["0x0000000000000000000000000000000000000001"]
+asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+asset_name = "USDC"
+asset_version = "2"
+rpc = ["https://one.example/", "https://two.example/"]
+key_file = "/nonexistent/gas.key"
+state_dir = "/nonexistent/state"
+socket = "/nonexistent/pay.sock"
+max_fee_per_payment_eth = "0.000005"
+max_gas_per_day_eth = "0.0005"
+low_gas_eth = "0.0002"
+"#;
+
+fn dir() -> TempDir {
+    tempfile::Builder::new()
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+}
+
+/// `GOOD` with the line of `key` replaced by `line`; an empty `line` removes it.
+fn with(key: &str, line: &str) -> String {
+    let start = format!("{key} = ");
+    assert!(GOOD.lines().any(|l| l.starts_with(&start)), "no {key}");
+    GOOD.lines()
+        .map(|l| if l.starts_with(&start) { line } else { l })
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+fn load(text: &str) -> Result<Config, Vec<String>> {
+    let dir = dir();
+    let path = dir.path().join("anvil-pay.toml");
+    fs::write(&path, text).unwrap();
+    Config::load(&path)
+}
+
+fn problems(text: &str) -> Vec<String> {
+    load(text).expect_err("accepted")
+}
+
+/// Exactly one problem, holding `part`.
+fn one_problem(text: &str, part: &str) {
+    let found = problems(text);
+    assert!(
+        found.len() == 1 && found[0].contains(part),
+        "want one problem with {part:?}, got {found:?}"
+    );
+}
+
+/// `GOOD` with `rpc_file` in place of `rpc`, naming a file of this content and mode.
+fn with_rpc_file(content: &str, mode: u32) -> (TempDir, String) {
+    let dir = dir();
+    let path: PathBuf = dir.path().join("rpc");
+    fs::write(&path, content).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    let text = with("rpc", &format!("rpc_file = \"{}\"", path.display()));
+    (dir, text)
+}
+
+fn hosts(config: &Config) -> Vec<String> {
+    config.rpc.iter().map(ToString::to_string).collect()
+}
+
+/// Regression caught: the example drifting from what is accepted.
+#[test]
+fn the_example_is_valid() {
+    let config = Config::load(EXAMPLE.as_ref()).expect("the example");
+    assert_eq!(config.chain_id, 84532);
+    assert_eq!(config.client_user, "anvil");
+    assert_eq!(config.max_fee_per_payment, 5_000_000_000_000);
+    assert_eq!(config.max_gas_per_day, 500_000_000_000_000);
+    assert_eq!(config.low_gas, 200_000_000_000_000);
+}
+
+#[test]
+fn the_keys_are_read_as_written() {
+    let config = load(GOOD).unwrap();
+    assert_eq!(config.pay_to.len(), 1);
+    assert_eq!(config.pay_to[0].0[19], 1);
+    assert_eq!(
+        config.asset.to_string(),
+        "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+    );
+    assert_eq!(config.asset_name, "USDC");
+    assert_eq!(config.asset_version, "2");
+    assert_eq!(hosts(&config), ["one.example", "two.example"]);
+    assert_eq!(config.key_file, PathBuf::from("/nonexistent/gas.key"));
+    assert_eq!(config.state_dir, PathBuf::from("/nonexistent/state"));
+    assert_eq!(config.socket, PathBuf::from("/nonexistent/pay.sock"));
+    let other = load(&format!("{GOOD}client_user = \"web\"\n")).unwrap();
+    assert_eq!(other.client_user, "web");
+}
+
+/// Regression caught: a config that reaches real money.
+#[test]
+fn base_mainnet_is_refused() {
+    for network in ["eip155:8453", "eip155:1", "base-sepolia"] {
+        one_problem(
+            &with("network", &format!("network = \"{network}\"")),
+            "this version is for the test network only",
+        );
+    }
+}
+
+/// Regression caught: a misspelled or retired setting that the operator believes is in force.
+#[test]
+fn unknown_keys_are_refused() {
+    one_problem(
+        &format!("{GOOD}real_money = true\n"),
+        "unknown key \"real_money\"",
+    );
+    one_problem(
+        &format!("{GOOD}[limits]\nx = 1\n"),
+        "unknown key \"limits\"",
+    );
+}
+
+/// Regression caught: a loss the operator did not choose.
+#[test]
+fn the_three_amounts_are_required() {
+    for key in [
+        "max_fee_per_payment_eth",
+        "max_gas_per_day_eth",
+        "low_gas_eth",
+    ] {
+        one_problem(&with(key, ""), &format!("{key} is required"));
+    }
+}
+
+/// Regression caught: a fix-one-run-again loop.
+#[test]
+fn every_problem_is_listed_at_once() {
+    let text = with("max_gas_per_day_eth", "");
+    let text = text
+        .replace("low_gas_eth = \"0.0002\"\n", "")
+        .replace("eip155:84532", "eip155:8453")
+        .replace("asset_name = \"USDC\"", "asset_name = 3");
+    let found = problems(&format!("{text}one = 1\ntwo = 2\n")).join("\n");
+    for part in [
+        "max_gas_per_day_eth is required",
+        "low_gas_eth is required",
+        "test network only",
+        "asset_name must be a string",
+        "unknown key \"one\"",
+        "unknown key \"two\"",
+    ] {
+        assert!(found.contains(part), "no {part:?} in {found}");
+    }
+    assert_eq!(found.lines().count(), 6, "{found}");
+}
+
+#[test]
+fn every_key_but_client_user_is_required() {
+    for key in [
+        "network",
+        "pay_to",
+        "asset",
+        "asset_name",
+        "asset_version",
+        "key_file",
+        "state_dir",
+        "socket",
+    ] {
+        one_problem(&with(key, ""), &format!("{key} is required"));
+    }
+    one_problem(&with("rpc", ""), "rpc or rpc_file is required");
+    for key in ["asset_name", "asset_version"] {
+        one_problem(&with(key, &format!("{key} = \"\"")), "must not be empty");
+    }
+    one_problem(&format!("{GOOD}client_user = \"\"\n"), "must not be empty");
+}
+
+fn amount(written: &str) -> Result<u128, Vec<String>> {
+    load(&with("low_gas_eth", &format!("low_gas_eth = {written}"))).map(|c| c.low_gas)
+}
+
+/// Regression caught: an amount rounded, or read as another one than was written.
+#[test]
+fn amounts_parse_exactly() {
+    for (written, wei) in [
+        ("0.000005", 5_000_000_000_000),
+        ("0.000000000000000001", 1),
+        ("1", 1_000_000_000_000_000_000),
+        ("12.5", 12_500_000_000_000_000_000),
+        ("0", 0),
+    ] {
+        assert_eq!(amount(&format!("\"{written}\"")), Ok(wei), "{written}");
+    }
+    for written in [
+        "\"0.0000000000000000001\"",
+        "\"+1\"",
+        "\"-1\"",
+        "\"1e3\"",
+        "\"0.1e1\"",
+        "\"\"",
+        "\".5\"",
+        "\"1.\"",
+        "\" 1\"",
+        "\"1_000\"",
+        "\"1.2.3\"",
+        "\"340282366920938463464\"",
+        "\"999999999999999999999999999999999999999999\"",
+        "0.000005",
+        "1",
+    ] {
+        let found = amount(written).expect_err(written);
+        assert!(
+            found.len() == 1 && found[0].starts_with("low_gas_eth must be"),
+            "{written}: {found:?}"
+        );
+    }
+}
+
+/// Regression caught: a cap under which no payment could ever be sent.
+#[test]
+fn the_cap_must_cover_the_gas_limit_at_one_wei() {
+    let cap = |wei: u64| {
+        with(
+            "max_fee_per_payment_eth",
+            &format!("max_fee_per_payment_eth = \"0.{wei:018}\""),
+        )
+    };
+    assert_eq!(GAS_LIMIT, 150_000);
+    assert_eq!(load(&cap(150_000)).unwrap().max_fee_per_payment, 150_000);
+    one_problem(&cap(149_999), "max_fee_per_payment_eth must be at least");
+}
+
+#[test]
+fn empty_pay_to_is_refused() {
+    one_problem(&with("pay_to", "pay_to = []"), "pay_to must not be empty");
+    for bad in [
+        "pay_to = \"0x0000000000000000000000000000000000000001\"",
+        "pay_to = [1]",
+    ] {
+        one_problem(&with("pay_to", bad), "pay_to must be a list of strings");
+    }
+    for bad in ["0x01", "0000000000000000000000000000000000000001aa"] {
+        one_problem(
+            &with("pay_to", &format!("pay_to = [\"{bad}\"]")),
+            "pay_to entry 1",
+        );
+    }
+    one_problem(&with("asset", "asset = \"USDC\""), "asset must be 0x");
+}
+
+/// Regression caught: a file that means another thing under another working directory.
+#[test]
+fn relative_paths_are_refused() {
+    for key in ["key_file", "state_dir", "socket"] {
+        for path in ["gas.key", "./x", ""] {
+            one_problem(
+                &with(key, &format!("{key} = \"{path}\"")),
+                &format!("{key} must be an absolute path"),
+            );
+        }
+    }
+    one_problem(
+        &with("rpc", "rpc_file = \"rpc\""),
+        "rpc_file must be an absolute path",
+    );
+}
+
+#[test]
+fn rpc_and_rpc_file_exclude_each_other() {
+    let (_dir, text) = with_rpc_file("https://one.example/\n", 0o600);
+    one_problem(
+        &format!("{text}rpc = [\"https://two.example/\"]\n"),
+        "rpc and rpc_file are both set",
+    );
+    let (_dir, text) = with_rpc_file(
+        "\n  https://one.example/v2/abc  \r\n\nhttps://two.example/?key=abc\n\n",
+        0o600,
+    );
+    let config = load(&text).unwrap();
+    assert_eq!(hosts(&config), ["one.example", "two.example"]);
+    assert_eq!(config.rpc[1].uri().query(), Some("key=abc"));
+}
+
+/// Regression caught: a provider spoken to in the clear, or one asked twice and counted as
+/// two that agree.
+#[test]
+fn rpc_needs_https_and_distinct_hosts() {
+    let rpc = |list: &str| with("rpc", &format!("rpc = [{list}]"));
+    assert!(load(&rpc("\"https://one.example/\"")).is_ok(), "one");
+    assert!(
+        load(&rpc(
+            "\"https://localhost:1/\", \"https://127.0.0.1:1/\", \"https://[::1]:1/\""
+        ))
+        .is_ok()
+    );
+    one_problem(&rpc(""), "names no URL");
+    one_problem(
+        &rpc("\"http://one.example/\""),
+        "(one.example): must be https",
+    );
+    one_problem(&rpc("\"one.example\""), "not an https URL");
+    one_problem(&rpc("\"https:///x\""), "not an https URL");
+    one_problem(
+        &rpc("\"https://me@one.example/\""),
+        "(one.example): must not hold a user name",
+    );
+    for second in ["https://ONE.example/other", "https://one.example:8443/"] {
+        one_problem(
+            &rpc(&format!("\"https://one.example/\", \"{second}\"")),
+            "two URLs name the host",
+        );
+    }
+    let (_dir, text) = with_rpc_file("\n\n", 0o600);
+    one_problem(&text, "names no URL");
+}
+
+/// Regression caught: API keys that another account on the box can copy.
+#[test]
+fn rpc_file_others_can_read_is_refused() {
+    for mode in [0o640, 0o604, 0o644] {
+        let (_dir, text) = with_rpc_file("https://one.example/\n", mode);
+        one_problem(&text, "group or others have access");
+    }
+    let (_dir, text) = with_rpc_file("https://one.example/\n", 0o400);
+    assert!(load(&text).is_ok());
+    one_problem(
+        &with("rpc", "rpc_file = \"/nonexistent/rpc\""),
+        "rpc_file /nonexistent/rpc",
+    );
+}
+
+/// Regression caught: an API key, or a secret pasted into the wrong line, reaching a log.
+#[test]
+fn an_rpc_key_is_never_shown() {
+    const KEY: &str = "SECRETkey";
+    let config = load(&with(
+        "rpc",
+        &format!("rpc = [\"https://one.example/v2/{KEY}\", \"https://two.example/?k={KEY}\"]"),
+    ))
+    .unwrap();
+    assert!(!format!("{config:?}").contains(KEY), "Debug");
+    assert_eq!(format!("{:?}", config.rpc[0]), "one.example");
+    assert_eq!(config.rpc[0].to_string(), "one.example");
+
+    let mut texts = vec![
+        with("rpc", &format!("rpc = [\"http://one.example/{KEY}\"]")),
+        with("rpc", &format!("rpc = [\"{KEY}\"]")),
+        with("rpc", &format!("rpc = [\"https//one.example/{KEY}\"]")),
+        with("rpc", &format!("rpc = [\"https://{KEY}@one.example/\"]")),
+        with("rpc", &format!("rpc = \"https://one.example/{KEY}\"")),
+        with(
+            "rpc",
+            &format!("rpc = [\"https://one.example/{KEY}\", \"https://one.example/{KEY}2\"]"),
+        ),
+        // Not TOML: the parser's own message would quote the line.
+        with(
+            "rpc",
+            &format!("rpc = [\"https://one.example/{KEY}\" \"x\"]"),
+        ),
+        with("rpc", &format!("rpc = [\"https://one.example/{KEY}")),
+        with("rpc", &format!("rpc_file = \"https://one.example/{KEY}\"")),
+        with("key_file", &format!("key_file = \"{KEY}\"")),
+        with("pay_to", &format!("pay_to = [\"{KEY}\"]")),
+        with("asset", &format!("asset = \"{KEY}\"")),
+        with("network", &format!("network = \"{KEY}\"")),
+        with("low_gas_eth", &format!("low_gas_eth = \"{KEY}\"")),
+    ];
+    let mut keep = Vec::new();
+    for line in [KEY.to_owned(), format!("http://one.example/{KEY}")] {
+        let (dir, text) = with_rpc_file(&format!("https://two.example/\n\n{line}\n"), 0o600);
+        one_problem(&text, "line 3");
+        keep.push(dir);
+        texts.push(text);
+    }
+    for (i, text) in texts.iter().enumerate() {
+        for problem in problems(text) {
+            assert!(!problem.contains(KEY), "case {i}: {problem}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_is_not_toml_is_named_by_its_line() {
+    one_problem(&format!("{GOOD}nonsense\n"), "not valid TOML at line 13");
+    let missing = Config::load("/nonexistent/anvil-pay.toml".as_ref()).expect_err("read");
+    assert!(missing.len() == 1 && missing[0].contains("/nonexistent/anvil-pay.toml"));
+}
+
+fn validate(text: &str, dir: &TempDir) -> Output {
+    let path = dir.path().join("anvil-pay.toml");
+    fs::write(&path, text).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_anvil-pay"))
+        .arg("validate")
+        .arg(path)
+        .output()
+        .unwrap()
+}
+
+/// Regression caught: `validate` needing the key or making the state directory, so it cannot
+/// run before the box is set up.
+#[test]
+fn validate_checks_the_config_and_nothing_else() {
+    let dir = dir();
+    let state = dir.path().join("state");
+    let text = with("state_dir", &format!("state_dir = \"{}\"", state.display()));
+    let good = validate(&text, &dir);
+    assert_eq!(good.status.code(), Some(0));
+    assert_eq!(good.stdout, b"ok\n");
+    assert!(good.stderr.is_empty());
+    assert!(!state.exists());
+
+    let bad = validate(&format!("{text}one = 1\ntwo = 2\n"), &dir);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(bad.stderr).unwrap(),
+        "error: unknown key \"one\"\nerror: unknown key \"two\"\n"
+    );
+}

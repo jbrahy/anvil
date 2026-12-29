@@ -1,6 +1,8 @@
 //! `anvil-pay` verifies and collects x402 EIP-3009 payments on Base Sepolia for the sites
-//! anvil hosts. So far: the encodings, the signatures and the gas key that pays for sending.
+//! anvil hosts. So far: the config, the encodings, the signatures and the gas key that pays
+//! for sending.
 
+pub mod config;
 pub mod eth;
 pub mod key;
 
@@ -22,8 +24,20 @@ pub fn cli(args: impl Iterator<Item = OsString>) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [command, file] if command == "validate" => match config::Config::load(Path::new(file)) {
+            Ok(_) => {
+                println!("ok");
+                ExitCode::SUCCESS
+            }
+            Err(problems) => {
+                for problem in problems {
+                    eprintln!("error: {problem}");
+                }
+                ExitCode::FAILURE
+            }
+        },
         _ => {
-            eprintln!("usage: anvil-pay new-key <file>");
+            eprintln!("usage: anvil-pay new-key <file> | validate <config>");
             ExitCode::from(2)
         }
     }
