@@ -5,35 +5,25 @@
 use crate::server::Opened;
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Config, SandboxMode as ConfigMode};
-use anvil_sandbox::{SandboxEnvelope, SandboxMode, SandboxReport, SandboxSupport};
+use anvil_sandbox::{
+    RESOLVER_DIRS, RESOLVER_FILES, SandboxEnvelope, SandboxMode, SandboxReport, SandboxSupport,
+};
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// System files anvil (through the C library and its own crates) reads after startup, when
-/// present: name resolution (`getaddrinfo` threads, the ACME resolver), user and group
-/// lookups (`admin_group`, checked on every reload), the dynamic loader's cache (NSS
-/// modules are loaded on first lookup), randomness and the trust roots (`load_native_certs`
-/// on every reload with TLS upstreams or x402).
-const SYSTEM_READ: &[&str] = &[
-    "/etc/resolv.conf",
-    "/etc/hosts",
-    "/etc/nsswitch.conf",
-    "/etc/host.conf",
-    "/etc/gai.conf",
-    "/etc/passwd",
-    "/etc/group",
-    "/etc/ld.so.cache",
-    "/dev/urandom",
-    "/dev/random",
-];
+/// present, beside those of name resolution (`anvil_sandbox::RESOLVER_FILES`, for
+/// `getaddrinfo` threads and the ACME resolver): user and group lookups (`admin_group`,
+/// checked on every reload) and randomness.
+const SYSTEM_READ: &[&str] = &["/etc/passwd", "/etc/group", "/dev/urandom", "/dev/random"];
 
-/// System directories read after startup, when present: the trust root stores
-/// `rustls-native-certs` probes (and where their links lead), the NSS modules the C library
-/// loads on its first lookup, systemd-resolved's files (`/etc/resolv.conf` often links there,
-/// and the file is replaced, not rewritten), and this process's own `/proc` entry (a
-/// no-follow chmod of the admin socket goes through `/proc/self/fd` on older kernels).
+/// System directories read after startup, when present, beside
+/// `anvil_sandbox::RESOLVER_DIRS`: the trust root stores `rustls-native-certs` probes (and
+/// where their links lead; `load_native_certs` runs on every reload with TLS upstreams or
+/// x402), and this process's own `/proc` entry (a no-follow chmod of the admin socket goes
+/// through `/proc/self/fd` on older kernels).
 const SYSTEM_READ_DIRS: &[&str] = &[
     "/etc/ssl",
     "/etc/pki",
@@ -41,11 +31,6 @@ const SYSTEM_READ_DIRS: &[&str] = &[
     "/etc/security/certificates",
     "/usr/share/ca-certificates",
     "/usr/local/share/ca-certificates",
-    "/lib",
-    "/lib64",
-    "/usr/lib",
-    "/usr/lib64",
-    "/run/systemd/resolve",
     "/proc/self",
 ];
 
@@ -687,7 +672,12 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
         let r = g.extra("[global.sandbox] extra_read_write", p)?;
         g.write.push(r);
     }
-    for p in SYSTEM_READ.iter().chain(SYSTEM_READ_DIRS) {
+    for p in RESOLVER_FILES
+        .iter()
+        .chain(SYSTEM_READ)
+        .chain(RESOLVER_DIRS)
+        .chain(SYSTEM_READ_DIRS)
+    {
         match resolve(Path::new(p)) {
             Ok(r) => g.read.push(r),
             Err(_) => g.unresolved.push(PathBuf::from(p)),
@@ -757,7 +747,7 @@ const ROOT_NOTE: &str = "with its capabilities dropped it still owns root's file
                          [global] user is not applied";
 
 /// Said at startup (and by the preview) when Landlock applies: the system files in
-/// `SYSTEM_READ` are granted as files, so a rule holds the file present at startup.
+/// `SYSTEM_READ` and `RESOLVER_FILES` are granted as files, so a rule holds the file present at startup.
 const SYSTEM_FILES_NOTE: &str = "sandbox: system files such as /etc/resolv.conf, /etc/hosts, \
                                  /etc/passwd and /etc/group are granted as single files: once \
                                  one is replaced by a rename, name lookups can fail and a \
@@ -2656,8 +2646,10 @@ mod tests {
         let (loaded, _logs) = logs_loaded(&dir);
         let plan = plan_with(&loaded, &[], false).unwrap();
         let mut missing = 0;
-        for p in SYSTEM_READ
+        for p in RESOLVER_FILES
             .iter()
+            .chain(SYSTEM_READ)
+            .chain(RESOLVER_DIRS)
             .chain(SYSTEM_READ_DIRS)
             .chain(SYSTEM_READ_WRITE)
             .chain(SYSTEM_CONNECT)

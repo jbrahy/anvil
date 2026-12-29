@@ -12,6 +12,28 @@ pub use caps::drop_capabilities;
 pub use detect::{SandboxSupport, SeccompSupport, detect};
 pub use envelope::SandboxEnvelope;
 
+/// Files name resolution reads after startup, when present: `getaddrinfo`'s own and the
+/// dynamic loader's cache (NSS modules are loaded on first lookup).
+pub const RESOLVER_FILES: &[&str] = &[
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/host.conf",
+    "/etc/gai.conf",
+    "/etc/ld.so.cache",
+];
+
+/// Directories name resolution reads after startup, when present: the NSS modules the C
+/// library loads on its first lookup, and systemd-resolved's files (`/etc/resolv.conf`
+/// often links there, and the file is replaced, not rewritten).
+pub const RESOLVER_DIRS: &[&str] = &[
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/run/systemd/resolve",
+];
+
 /// How strictly to confine the process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SandboxMode {
