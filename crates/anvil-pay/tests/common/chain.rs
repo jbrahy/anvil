@@ -266,6 +266,8 @@ pub struct State {
     pub tokens: HashMap<Address, u128>,
     pub used: HashSet<(Address, Hash)>,
     pub numbers: HashMap<Address, u64>,
+    /// Changes what a receipt says was moved.
+    pub tamper: Option<fn(&mut Vec<Value>)>,
     /// Sent and not mined.
     pub pool: Vec<Tx>,
     /// Block and receipt, by transaction.
@@ -405,6 +407,9 @@ impl State {
             Ok(_) => (false, tx.gas),
             Err(_) => (false, REVERT_GAS.min(tx.gas)),
         };
+        if let Some(tamper) = self.tamper {
+            tamper(&mut logs);
+        }
         let price = tx.max_fee.min(self.base_fee + tx.tip);
         let cost = u128::from(used) * price + self.l1_fee + self.operator_charge(used);
         let balance = self.eth.entry(tx.from).or_default();
@@ -465,6 +470,8 @@ pub struct Faults {
     /// It acts on a call, and answers, only this much later; a caller gone by then has had
     /// nothing done.
     pub delay: Duration,
+    /// Longer for one method, or for `eth_call` by selector, on top of nothing else.
+    pub slow: HashMap<String, Duration>,
     /// `eth_sendRawTransaction` is refused.
     pub refuse_sends: bool,
     /// The answer is not JSON.
@@ -686,7 +693,13 @@ async fn answer(request: Request<Incoming>, shared: &Shared, i: usize) -> Respon
     let method = call["method"].as_str().unwrap().to_owned();
     let params = &call["params"];
     // Outside the lock, so the others are not held up.
-    let delay = shared.providers[i].lock().unwrap().faults.delay;
+    let delay = {
+        let provider = shared.providers[i].lock().unwrap();
+        let selector = params[0]["data"].as_str().and_then(|data| data.get(..10));
+        let named = selector.filter(|_| method == "eth_call");
+        let slow = provider.faults.slow.get(named.unwrap_or(&method));
+        slow.copied().unwrap_or(provider.faults.delay)
+    };
     tokio::time::sleep(delay).await;
     // `None` hangs.
     let text = {

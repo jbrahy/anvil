@@ -1,24 +1,42 @@
-//! The decision that a payment is good: [`Engine::verify`]. anvil is not trusted: what it
-//! says is required is held against the helper's own config.
+//! The decision that a payment is good, [`Engine::verify`], and its collection,
+//! [`Engine::settle`]. anvil is not trusted: what it says is required is held against the
+//! helper's own config.
 //!
-//! Gas, fees, the day's budget, a stuck number and a blocked payer are not looked at here:
+//! A payer is never charged twice, and once something is signed every answer names its
+//! transaction.
+//!
+//! In verify, gas, fees, the day's budget, a stuck number and a blocked payer are not looked at here:
 //! a returning customer must pass verify to be given the page again, so settle refuses for
 //! those, before anything is signed.
 
-use crate::chain::Chain;
+use crate::chain::{Chain, Receipt, Transfer};
 use crate::config::{Config, GAS_LIMIT};
 use crate::eth::{
-    Address, Authorization, Domain, PayerSignature, recover_payer, transfer_call, unhex,
+    Address, Authorization, Domain, Hash, PayerSignature, recover_payer, transfer_call, unhex,
 };
-use crate::journal::State;
-use anvil_x402::{PaymentPayload, PaymentRequirements, VerifyResponse, local_check};
+use crate::journal::{End, Journal, KEEP, Outcome, State};
+use crate::key::GasKey;
+pub use crate::sender::MAX_OPEN;
+use crate::sender::{Balance, FEES_GOOD, Fees, Job, Sender, Step, now};
+use anvil_x402::{
+    PaymentPayload, PaymentRequirements, SettleResponse, VerifyResponse, local_check,
+};
 use serde_json::Value;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 
 /// Within this a verify is answered: anvil waits 2 s.
 pub const VERIFY_BUDGET: Duration = Duration::from_millis(1800);
+/// Within this of a settle call's arrival a transaction is signed, or it never is.
+pub const SEND_BY: Duration = Duration::from_millis(2500);
+/// Within this of its arrival a settle call is answered: anvil waits 5 s.
+pub const ANSWER_BY: Duration = Duration::from_secs(4);
+/// How often the providers are asked for a receipt.
+const POLL: Duration = Duration::from_millis(250);
+/// More than a signed payment transaction is long: the L1 fee goes by its length, and is
+/// asked before there is one to measure.
+const TX_BYTES: usize = 450;
 /// The longest an authorization may still be valid for, in seconds: the longest a site's
 /// config can ask. anvil holds each payment to its own site's, shorter limit.
 pub const MAX_WINDOW: u64 = 86_400;
@@ -31,6 +49,35 @@ pub mod reason {
     pub const UNSUPPORTED_SIGNATURE: &str = "unsupported_signature";
     pub const PAYMENT_WOULD_FAIL: &str = "payment_would_fail";
     pub const CHAIN_UNAVAILABLE: &str = "chain_unavailable";
+    pub const PAYER_BLOCKED: &str = "payer_blocked";
+    pub const INSUFFICIENT_FUNDS: &str = "insufficient_funds";
+    pub const FEE_TOO_HIGH: &str = "fee_too_high";
+    pub const OUT_OF_GAS: &str = "out_of_gas";
+    pub const DAILY_LIMIT: &str = "daily_limit";
+    pub const BUSY: &str = "busy";
+    /// The helper itself cannot take payments until it is restarted.
+    pub const UNAVAILABLE: &str = "helper_unavailable";
+    /// Signed and sent, or perhaps sent, and not yet known.
+    pub const PENDING: &str = "settlement_pending";
+    pub const TRANSACTION_FAILED: &str = "transaction_failed";
+    pub const NONCE_USED: &str = "invalid_transaction_nonce_already_used";
+
+    /// Every reason of a settle that signed nothing: it names no transaction, and anvil
+    /// lets the payment be tried again.
+    pub const NOTHING_SIGNED: [&str; 12] = [
+        INVALID_PAYMENT,
+        INVALID_SIGNATURE,
+        UNSUPPORTED_SIGNATURE,
+        PAYMENT_WOULD_FAIL,
+        CHAIN_UNAVAILABLE,
+        PAYER_BLOCKED,
+        INSUFFICIENT_FUNDS,
+        FEE_TOO_HIGH,
+        OUT_OF_GAS,
+        DAILY_LIMIT,
+        BUSY,
+        UNAVAILABLE,
+    ];
 }
 
 /// A refusal, and its payer once the signature has proven one.
@@ -47,30 +94,127 @@ fn unproven(reason: &'static str) -> Refusal {
     }
 }
 
+/// A payment that passed verify.
+struct Good {
+    auth: Authorization,
+    call: Vec<u8>,
+}
+
+/// A settle call: what it asks about, and by when.
+struct Call {
+    auth: Authorization,
+    instance: Hash,
+    /// Whether what is required is ours, and is what the authorization pays.
+    fits: bool,
+    send_by: Instant,
+    answer_by: Instant,
+}
+
+/// What the journal says to a settle call of an authorization it holds.
+enum Held {
+    Answer(SettleResponse),
+    /// Sent, or being sent, for this anvil: its transaction is to be followed.
+    Open(Hash),
+}
+
+enum Collected {
+    Refused(&'static str),
+    /// Another call signed it first.
+    Held,
+    /// Signed, and not sent because it could not be written.
+    Unwritten(Hash),
+    Sent(Hash),
+}
+
 pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     config: Config,
     domain: Domain,
     chain: Chain,
-    /// Never held across an await.
-    state: Arc<Mutex<State>>,
-    /// The gas wallet, which sends what is simulated here.
-    wallet: Address,
+    sender: Arc<Sender>,
+    /// The last fee reading, which jobs share while it is good: each asking for its own is
+    /// more calls at once than a provider takes.
+    fees: tokio::sync::Mutex<Option<Fees>>,
 }
 
 impl Engine {
-    pub fn new(config: Config, chain: Chain, state: State, wallet: Address) -> Engine {
+    /// `state` is what `journal` was opened with, and `key` the wallet it is of.
+    pub fn new(
+        config: Config,
+        chain: Chain,
+        key: GasKey,
+        journal: Journal,
+        state: State,
+    ) -> Engine {
         let domain = Domain {
             name: config.asset_name.clone(),
             version: config.asset_version.clone(),
             chain_id: config.chain_id,
             token: config.asset,
         };
+        let sender = Arc::new(Sender::new(&config, key, journal, state));
         Engine {
-            config,
-            domain,
-            chain,
-            state: Arc::new(Mutex::new(state)),
-            wallet,
+            inner: Arc::new(Inner {
+                config,
+                domain,
+                chain,
+                sender,
+                fees: tokio::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    /// For the tests: leaves the lock as a panic while holding it would.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn poison(&self) {
+        let sender = self.inner.sender.clone();
+        let panicked = std::thread::spawn(move || {
+            let _book = sender.book();
+            panic!("poisoned for a test");
+        });
+        assert!(panicked.join().is_err());
+    }
+
+    /// Collects the payment, at most once however often and by however many it is asked. A
+    /// caller that goes away changes nothing.
+    pub async fn settle(
+        &self,
+        payment: &PaymentPayload,
+        required: &PaymentRequirements,
+        instance: &Hash,
+    ) -> SettleResponse {
+        let arrived = Instant::now();
+        let inner = self.inner.clone();
+        let call = read(&payment.payload).map(|(auth, _)| {
+            Arc::new(Call {
+                fits: inner.ours(required)
+                    && required.amount.parse() == Ok(auth.value)
+                    && Address::parse(&required.pay_to) == Some(auth.to),
+                auth,
+                instance: *instance,
+                send_by: arrived + SEND_BY,
+                answer_by: arrived + ANSWER_BY,
+            })
+        });
+        let (payment, required) = (payment.clone(), required.clone());
+        let task = tokio::spawn({
+            let (inner, call) = (inner.clone(), call.clone());
+            async move { inner.settle(&payment, &required, call).await }
+        });
+        // The task answers by itself in time, unless the disk holds it or it panicked.
+        let backstop = arrived + ANSWER_BY + Duration::from_millis(100);
+        match timeout_at(backstop, task).await {
+            Ok(Ok(answer)) => answer,
+            _ => match call.as_ref().and_then(|c| inner.held(c)) {
+                Some(Held::Answer(answer)) => answer,
+                Some(Held::Open(hash)) => inner.pending(call.as_deref(), hash),
+                // Past `SEND_BY` with nothing to be found: it is never signed.
+                None => inner.refused(reason::BUSY, None, None),
+            },
         }
     }
 
@@ -80,11 +224,12 @@ impl Engine {
         payment: &PaymentPayload,
         required: &PaymentRequirements,
     ) -> VerifyResponse {
-        match self.judge(payment, required).await {
-            Ok(payer) => VerifyResponse {
+        let deadline = Instant::now() + VERIFY_BUDGET;
+        match self.inner.judge(payment, required, deadline).await {
+            Ok(good) => VerifyResponse {
                 is_valid: true,
                 invalid_reason: None,
-                payer: Some(payer.to_string()),
+                payer: Some(good.auth.from.to_string()),
             },
             Err(refusal) => VerifyResponse {
                 is_valid: false,
@@ -93,15 +238,17 @@ impl Engine {
             },
         }
     }
+}
 
-    /// The payer of a good payment. Only the last step asks the providers, so a payment
-    /// that is forged or already sent costs no call.
+impl Inner {
+    /// A good payment. Only the last step asks the providers, so a payment that is forged
+    /// or already sent costs no call.
     async fn judge(
         &self,
         payment: &PaymentPayload,
         required: &PaymentRequirements,
-    ) -> Result<Address, Refusal> {
-        let deadline = Instant::now() + VERIFY_BUDGET;
+        deadline: Instant,
+    ) -> Result<Good, Refusal> {
         let invalid = || unproven(reason::INVALID_PAYMENT);
         if !self.ours(required) {
             return Err(invalid());
@@ -111,12 +258,13 @@ impl Engine {
 
         // By the address the payment claims: there is no proven one yet, and it says no
         // more than the chain does.
-        let used = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .find(authorization.from, &authorization.nonce)
-            .is_some();
+        let used = {
+            let (book, poisoned) = self.sender.book();
+            if poisoned {
+                return Err(unproven(reason::UNAVAILABLE));
+            }
+            book.holds(authorization.from, &authorization.nonce)
+        };
         if used {
             return Err(unproven(reason::ALREADY_USED));
         }
@@ -132,17 +280,312 @@ impl Engine {
             .ok_or_else(invalid_signature)?;
 
         let call = transfer_call(&authorization, &signature);
-        let simulated = self
-            .chain
-            .simulate(self.wallet, self.config.asset, &call, GAS_LIMIT);
+        let simulated =
+            self.chain
+                .simulate(self.sender.wallet(), self.config.asset, &call, GAS_LIMIT);
         let refusal = |reason| Refusal {
             reason,
             payer: Some(payer),
         };
         match timeout_at(deadline, simulated).await {
-            Ok(Ok(true)) => Ok(payer),
+            Ok(Ok(true)) => Ok(Good {
+                auth: authorization,
+                call,
+            }),
             Ok(Ok(false)) => Err(refusal(reason::PAYMENT_WOULD_FAIL)),
             Ok(Err(_)) | Err(_) => Err(refusal(reason::CHAIN_UNAVAILABLE)),
+        }
+    }
+
+    async fn settle(
+        &self,
+        payment: &PaymentPayload,
+        required: &PaymentRequirements,
+        call: Option<Arc<Call>>,
+    ) -> SettleResponse {
+        // What cannot be read is not in the journal either, and verify would refuse it so.
+        let Some(call) = call else {
+            return self.refused(reason::INVALID_PAYMENT, None, None);
+        };
+        // Asked first: a payment already sent is past verify and, perhaps, its time window.
+        match self.held(&call) {
+            Some(Held::Answer(answer)) => return answer,
+            Some(Held::Open(hash)) => return self.follow(&call, hash).await,
+            None => {}
+        }
+        let (reason, payer) = match self.judge(payment, required, call.send_by).await {
+            Ok(good) => match self.collect(&call, good).await {
+                Collected::Sent(hash) => return self.follow(&call, hash).await,
+                Collected::Unwritten(hash) => return self.pending(Some(&call), hash),
+                // `held` below has it.
+                Collected::Held => (reason::UNAVAILABLE, None),
+                Collected::Refused(reason) => (reason, Some(call.auth.from)),
+            },
+            Err(refusal) => (refusal.reason, refusal.payer),
+        };
+        // No refusal without looking again: another call may have signed it meanwhile.
+        match self.held(&call) {
+            Some(Held::Answer(answer)) => answer,
+            Some(Held::Open(hash)) => self.follow(&call, hash).await,
+            // Held a moment ago and forgotten since: nothing to name.
+            None if reason == reason::ALREADY_USED => self.refused(reason::NONCE_USED, payer, None),
+            None => self.refused(reason, payer, None),
+        }
+    }
+
+    /// What is known of this authorization, when something was signed for it.
+    fn held(&self, call: &Call) -> Option<Held> {
+        let (book, poisoned) = self.sender.book();
+        let (from, nonce) = (call.auth.from, &call.auth.nonce);
+        let signing = book.signing.as_ref();
+        let signing = signing.filter(|s| s.auth.from == from && s.auth.nonce == *nonce);
+        let (auth, instance, hash, end) = match (signing, book.state.find(from, nonce)) {
+            (Some(s), _) => (&s.auth, s.instance, s.hash, None),
+            (None, Some(p)) => {
+                let last = p.sent.last().map(|s| s.hash).unwrap_or_default();
+                let hash = p.end.map_or(last, |end| end.hash);
+                (&p.auth, p.instance, hash, p.end)
+            }
+            (None, None) => return None,
+        };
+        // Another anvil, or other terms under the same payer and nonce: the payment that is
+        // here is not the one asked about.
+        let theirs = *auth != call.auth || !call.fits || instance != call.instance;
+        let answer = if theirs || now() > auth.valid_before.saturating_add(KEEP) {
+            self.refused(reason::NONCE_USED, Some(from), Some(hash))
+        } else if poisoned {
+            self.pending(Some(call), hash)
+        } else {
+            match end {
+                Some(end) if end.how == Outcome::Paid => self.ended(from, end),
+                Some(_) => self.refused(reason::NONCE_USED, Some(from), Some(hash)),
+                None => return Some(Held::Open(hash)),
+            }
+        };
+        Some(Held::Answer(answer))
+    }
+
+    /// Reads what the signing needs and hands the job to the sender until it is signed,
+    /// refused or out of time.
+    async fn collect(&self, call: &Call, good: Good) -> Collected {
+        let job = Arc::new(Job {
+            auth: good.auth,
+            instance: call.instance,
+            call: good.call,
+            send_by: call.send_by,
+        });
+        let mut ends = self.sender.changes();
+        let (mut balance, mut fees) = (None, None);
+        let mut waiting = None;
+        loop {
+            if Instant::now() >= call.send_by {
+                return Collected::Refused(waiting.unwrap_or(reason::BUSY));
+            }
+            let read = async {
+                tokio::join!(
+                    async {
+                        match balance {
+                            Some(balance) => Some(balance),
+                            None => self.balance(job.auth.from).await,
+                        }
+                    },
+                    async {
+                        match fees.take() {
+                            Some(fees) => Some(fees),
+                            None => self.fees().await,
+                        }
+                    },
+                )
+            };
+            let Ok((Some(token), Some(fee))) = timeout_at(call.send_by, read).await else {
+                return Collected::Refused(waiting.unwrap_or(reason::CHAIN_UNAVAILABLE));
+            };
+            (balance, fees) = (Some(token), Some(fee.clone()));
+            ends.borrow_and_update();
+            match self.sender.sign(job.clone(), token, fee).await {
+                Step::Signed { hash, raw: None } => return Collected::Unwritten(hash),
+                Step::Signed {
+                    hash,
+                    raw: Some(raw),
+                } => {
+                    self.send(raw);
+                    return Collected::Sent(hash);
+                }
+                Step::Held => return Collected::Held,
+                Step::Refused(reason) => return Collected::Refused(reason),
+                Step::Stale {
+                    balance: old_balance,
+                    fees: old_fees,
+                } => {
+                    balance = balance.filter(|_| !old_balance);
+                    fees = fees.filter(|_| !old_fees);
+                }
+                Step::Wait(reason) => {
+                    waiting = Some(reason);
+                    if timeout_at(call.send_by, ends.changed()).await.is_err() {
+                        return Collected::Refused(reason);
+                    }
+                }
+            }
+        }
+    }
+
+    fn send(&self, raw: Vec<u8>) {
+        let chain = self.chain.clone();
+        // Nobody waits for it: only a receipt says anything.
+        tokio::spawn(async move { chain.send(&raw).await });
+    }
+
+    async fn balance(&self, payer: Address) -> Option<Balance> {
+        // Counted before the asking: an end during it must show.
+        let ends = self.sender.ends();
+        let amount = self
+            .chain
+            .token_balance(self.config.asset, payer)
+            .await
+            .ok()?;
+        Some(Balance { amount, ends })
+    }
+
+    async fn fees(&self) -> Option<Fees> {
+        let mut last = self.fees.lock().await;
+        let first = self.sender.book().0.state.next_number().is_none();
+        if let Some(fees) = &*last
+            && fees.asked.elapsed() <= FEES_GOOD
+            && (!first || fees.number.is_some())
+        {
+            return Some(fees.clone());
+        }
+        let (asked, released) = (Instant::now(), self.sender.released());
+        let wallet = self.sender.wallet();
+        let (view, extra, number) = tokio::join!(
+            self.chain.view(wallet),
+            self.chain.extra_fees(TX_BYTES, GAS_LIMIT),
+            async {
+                match first {
+                    true => self.chain.number(wallet).await.map(Some),
+                    false => Ok(None),
+                }
+            },
+        );
+        let fees = Fees {
+            view: view.ok()?,
+            extra: extra.ok()?,
+            number: number.ok()?,
+            released,
+            asked,
+        };
+        *last = Some(fees.clone());
+        Some(fees)
+    }
+
+    /// Asks for the receipt until the end is recorded or the time to answer is up. `named`
+    /// is the transaction a pending answer names.
+    async fn follow(&self, call: &Call, named: Hash) -> SettleResponse {
+        loop {
+            let (end, sent): (Option<End>, Vec<Hash>) = {
+                let (book, poisoned) = self.sender.book();
+                if poisoned {
+                    break;
+                }
+                // Not there while it is being written.
+                match book.state.find(call.auth.from, &call.auth.nonce) {
+                    Some(p) => (p.end, p.sent.iter().map(|s| s.hash).collect()),
+                    None => (None, Vec::new()),
+                }
+            };
+            if let Some(end) = end {
+                return self.ended(call.auth.from, end);
+            }
+            for hash in sent {
+                if let Some(end) = self.conclude(call, hash).await {
+                    return self.ended(call.auth.from, end);
+                }
+            }
+            if Instant::now() + POLL >= call.answer_by {
+                break;
+            }
+            sleep(POLL).await;
+        }
+        self.pending(Some(call), named)
+    }
+
+    /// Records the end of the payment, when the providers agree on what `hash` did.
+    async fn conclude(&self, call: &Call, hash: Hash) -> Option<End> {
+        let receipt = timeout_at(call.answer_by, self.chain.receipt(&hash)).await;
+        let Receipt::Mined {
+            ok,
+            cost,
+            transfers,
+            ..
+        } = receipt.ok()?.ok()?
+        else {
+            return None;
+        };
+        let auth = &call.auth;
+        let paid = Transfer {
+            token: self.config.asset,
+            from: auth.from,
+            to: auth.to,
+            value: auth.value,
+        };
+        // Exactly one transfer of the token, and that one.
+        let ours = transfers.iter().filter(|t| t.token == self.config.asset);
+        let how = if ok && ours.eq([&paid]) {
+            Outcome::Paid
+        } else {
+            let used = self.chain.used(self.config.asset, auth.from, &auth.nonce);
+            match (timeout_at(call.answer_by, used).await.ok()?.ok()?, ok) {
+                (true, _) => Outcome::UsedElsewhere,
+                (false, false) if now() < auth.valid_before => Outcome::Failed,
+                // Too late to be collected: nothing the payer did.
+                (false, false) => Outcome::Cancelled,
+                // It succeeded and shows no such payment, yet the authorization is unused:
+                // nothing here can be believed.
+                (false, true) => return None,
+            }
+        };
+        if ok && how != Outcome::Paid {
+            eprintln!(
+                "anvil-pay: ERROR a transaction of payer {} succeeded without the payment, \
+                 check it: {}",
+                auth.from,
+                hex(hash)
+            );
+        }
+        self.sender.end(auth.clone(), hash, how, cost).await
+    }
+
+    fn ended(&self, payer: Address, end: End) -> SettleResponse {
+        let reason = match end.how {
+            Outcome::Paid => None,
+            Outcome::Failed | Outcome::Cancelled => Some(reason::TRANSACTION_FAILED),
+            Outcome::UsedElsewhere => Some(reason::NONCE_USED),
+        };
+        self.answer(reason, Some(payer), Some(end.hash))
+    }
+
+    fn pending(&self, call: Option<&Call>, hash: Hash) -> SettleResponse {
+        let payer = call.map(|c| c.auth.from);
+        self.refused(reason::PENDING, payer, Some(hash))
+    }
+
+    fn refused(&self, reason: &str, payer: Option<Address>, hash: Option<Hash>) -> SettleResponse {
+        self.answer(Some(reason), payer, hash)
+    }
+
+    fn answer(
+        &self,
+        reason: Option<&str>,
+        payer: Option<Address>,
+        hash: Option<Hash>,
+    ) -> SettleResponse {
+        SettleResponse {
+            success: reason.is_none(),
+            error_reason: reason.map(str::to_owned),
+            payer: payer.map(|payer| payer.to_string()),
+            transaction: hash.map(hex).unwrap_or_default(),
+            network: format!("eip155:{}", self.config.chain_id),
         }
     }
 
@@ -159,6 +602,11 @@ impl Engine {
             && amount.bytes().all(|b| b.is_ascii_digit())
             && amount.parse::<u128>().is_ok_and(|amount| amount > 0)
     }
+}
+
+pub(crate) fn hex(hash: Hash) -> String {
+    let digits: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    format!("0x{digits}")
 }
 
 /// The authorization and the signature's text, from a payload `local_check` has passed.

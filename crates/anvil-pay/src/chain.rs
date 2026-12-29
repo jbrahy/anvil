@@ -79,6 +79,7 @@ pub struct View {
     pub tip: u128,
 }
 
+#[derive(Clone)]
 pub struct Chain {
     providers: Vec<Provider>,
 }

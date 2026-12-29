@@ -2,6 +2,7 @@
 
 mod common {
     pub mod chain;
+    pub mod wallet;
 }
 
 use anvil_pay::chain::Chain;
@@ -10,12 +11,12 @@ use anvil_pay::eth::{Address, Authorization, PayerSignature, transfer_call};
 use anvil_pay::journal::{Entry, Event, Outcome, State};
 use anvil_x402::{OfferSettings, PaymentPayload, PaymentRequirements, VerifyResponse, offer};
 use common::chain::{Payer, SHOP, Say, StandIn, TOKEN, domain, hex, now};
+use common::wallet::{dir, journal, key};
 use serde_json::{Value, json};
 use std::time::Instant;
+use tempfile::TempDir;
 
 const PRICE: u128 = 10_000;
-/// The gas wallet. It holds no ETH unless a test gives it some: verify does not care.
-const WALLET: Address = Address([0x6a; 20]);
 const OTHER: Address = Address([0x99; 20]);
 
 /// What anvil sends for a page of [`PRICE`] at [`SHOP`].
@@ -72,6 +73,8 @@ struct Shop {
     payer: Payer,
     auth: Authorization,
     required: PaymentRequirements,
+    /// The journal's directory and the key's.
+    dir: TempDir,
 }
 
 async fn shop() -> Shop {
@@ -84,13 +87,16 @@ async fn shop() -> Shop {
         payer,
         auth,
         required: required(),
+        dir: dir(),
     }
 }
 
 impl Shop {
     fn engine(&self, state: State) -> Engine {
         let chain = Chain::new(&self.stand.rpc(), self.stand.roots.clone()).unwrap();
-        Engine::new(self.stand.config(), chain, state, WALLET)
+        let (journal, _) = journal(self.dir.path(), &key(self.dir.path()));
+        let key = key(self.dir.path());
+        Engine::new(self.stand.config(), chain, key, journal, state)
     }
 
     fn good(&self) -> PaymentPayload {
@@ -328,7 +334,8 @@ async fn the_payment_itself_is_simulated_from_the_gas_wallet() {
     let call = transfer_call(&shop.auth, &shop.payer.sign(&shop.auth));
     assert_eq!(shop.stand.asked(0), ["eth_call"]);
     let sent = &shop.stand.params(0)[0][0];
-    assert_eq!(sent["from"], json!(WALLET.to_string()));
+    let wallet = key(shop.dir.path()).address();
+    assert_eq!(sent["from"], json!(wallet.to_string()));
     assert_eq!(sent["to"], json!(domain().token.to_string()));
     // Not assert_eq: the call holds the payer's signature.
     assert!(sent["data"] == json!(hex(&call)), "call data");

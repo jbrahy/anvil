@@ -317,6 +317,51 @@ impl Sink for File {
     }
 }
 
+/// How a sabotaged journal misbehaves: for the tests of what comes after.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum Sabotage {
+    Fail,
+    Panic,
+    /// Writes, this much later.
+    Slow(std::time::Duration),
+}
+
+/// Holds the place of the sink while it is wrapped.
+#[cfg(debug_assertions)]
+struct NoSink;
+
+#[cfg(debug_assertions)]
+impl Sink for NoSink {
+    fn append(&mut self, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("no sink"))
+    }
+}
+
+#[cfg(debug_assertions)]
+struct Sabotaged {
+    out: Box<dyn Sink>,
+    after: usize,
+    how: Sabotage,
+}
+
+#[cfg(debug_assertions)]
+impl Sink for Sabotaged {
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        if self.after > 0 {
+            self.after -= 1;
+        } else {
+            match self.how {
+                Sabotage::Fail => return Err(io::Error::other("sabotaged")),
+                Sabotage::Panic => panic!("sabotaged"),
+                Sabotage::Slow(by) => std::thread::sleep(by),
+            }
+        }
+        self.out.append(line)
+    }
+}
+
 /// The journal of one helper, open for writing. It holds the directory's lock.
 pub struct Journal {
     path: PathBuf,
@@ -440,6 +485,14 @@ impl Journal {
             broken: false,
         };
         Ok((journal, state))
+    }
+
+    /// For the tests: every write after the next `after` misbehaves, until the month turns.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn sabotage(&mut self, after: usize, how: Sabotage) {
+        let out = std::mem::replace(&mut self.out, Box::new(NoSink));
+        self.out = Box::new(Sabotaged { out, after, how });
     }
 
     /// Returns once `event` is synced to disk. After a failure every write is refused until
