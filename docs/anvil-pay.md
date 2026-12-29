@@ -45,7 +45,13 @@ systemd**. anvil is taken to run as user `anvil` with group `anvil`; check with
 
    ```bash
    sudo test -e /etc/anvil-pay/anvil-pay.toml || sudo install -o root -g anvil-pay -m 0640 examples/anvil-pay/anvil-pay.toml /etc/anvil-pay/anvil-pay.toml
+   ```
+
+   ```bash
    sudoedit /etc/anvil-pay/anvil-pay.toml
+   ```
+
+   ```bash
    sudo anvil-pay validate /etc/anvil-pay/anvil-pay.toml
    ```
 
@@ -281,6 +287,9 @@ known to others, go to [At once](#at-once).
 
    ```bash
    sudoedit /etc/anvil-pay/anvil-pay.toml
+   ```
+
+   ```bash
    sudo anvil-pay validate /etc/anvil-pay/anvil-pay.toml && sudo systemctl restart anvil-pay
    ```
 
@@ -307,6 +316,9 @@ known to others, go to [At once](#at-once).
    sudo mv -nT /var/lib/anvil-pay "/var/lib/anvil-pay.$S" &&
    echo "the old key and record now end in .$S"
    ```
+
+   If it does not print `the old key and record now end in`, stop: the old key is still in place.
+   Do not start the helper.
 
 5. Make the new key. It refuses to write over one:
 
@@ -342,6 +354,9 @@ there unless you import the old key into a wallet.
    echo "the old key and record now end in .$S"
    ```
 
+   If it does not print `the old key and record now end in`, stop: the old key is still in place.
+   Do not start the helper.
+
 3. Make the new key:
 
    ```bash
@@ -349,9 +364,25 @@ there unless you import the old key into a wallet.
    ```
 
 4. Fund the new address and `sudo systemctl start anvil-pay`.
-5. Check on the chain every payment the old record leaves open or not yet final
-   ([Reading the journal](#reading-the-journal), in `/var/lib/anvil-pay.<date>`). Customers waiting
-   for those pages may pay twice: [refund](#refunds) them.
+5. Check on the chain every payment the old record leaves open or not yet final. This lists their
+   numbers. Put the date of the set-aside record after `D=`; nothing printed by a `D` that exists
+   means none:
+
+   ```bash
+   D=/var/lib/anvil-pay.DATE
+   sudo test -d "${D:?}" &&
+   comm -23 <(sudo grep -rh '"e":"signed"' "$D" | grep -o '"number":[0-9]*' | sort -u) <(sudo grep -rh '"e":"final"' "$D" | grep -o '"number":[0-9]*' | sort -u)
+   ```
+
+   Then, for each number after `N=`, its payer, amount and transaction hashes:
+
+   ```bash
+   N=NUMBER
+   sudo grep -rhE "\"number\":${N:?}," "${D:?}" | grep '"e":' | grep -o '"e":"[a-z]*"\|"from":"0x[0-9a-f]*"\|"value":"[0-9]*"\|"hash":"0x[0-9a-f]*"'
+   ```
+
+   A payment in a damaged line is not listed: check the newest transactions of the old wallet on the
+   explorer too. Customers waiting for these pages may pay twice: [refund](#refunds) them.
 
 ## The key leaked
 
@@ -482,15 +513,23 @@ is still waiting for a page may be refused it, or pay a second time for it.
 ## Restoring a host from a backup
 
 Restore with the helper off (`sudo systemctl disable --now anvil-pay`), so that it does not start by
-itself on an old record.
+itself on an old record. When it runs as it should, turn it on again for the next boot:
+`sudo systemctl enable anvil-pay`.
 
 - **Never put an older state directory over a newer one.** The newer one knows payments the older
   one does not.
 - **Never run two hosts on one key.** Turn the old host's helper off for good before the new one
   starts.
-- **The record is lost, or you cannot tell that it is the latest:** use a new key and an empty state
-  directory ([At once](#at-once); on a fresh host, [Set up](#set-up)). Then check on the chain what
-  the old wallet sent last.
+- **The record is lost, or you cannot tell that it is the latest:** do not start the helper on the old
+  key. If `/etc/anvil-pay/gas.key` is there, make sure the state directory exists, or the old key
+  cannot be set aside, then [move to a new key at once](#at-once):
+
+  ```bash
+  sudo install -d -o anvil-pay -g anvil-pay -m 0700 /var/lib/anvil-pay
+  ```
+
+  [Set up](#set-up) is only for a host with no `gas.key`. Then check on the chain what the old wallet
+  sent last.
 
 ## Before restarting or upgrading anvil
 
