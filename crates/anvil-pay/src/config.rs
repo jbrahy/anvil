@@ -8,7 +8,7 @@ use http::Uri;
 use http::uri::Scheme;
 use std::fmt;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use toml::{Table, Value};
 
 /// The gas every payment's transaction is given; real ones used 85,720 and 102,820.
@@ -19,6 +19,12 @@ const CHAIN_ID: u64 = 84532;
 
 const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 
+/// The longest path the system binds a socket to is a little over this.
+const MAX_SOCKET: usize = 100;
+
+/// The longest unknown key that is named: a longer one may be a secret.
+const MAX_NAME: usize = 40;
+
 /// A provider's address. It often holds an API key, so only its host is ever shown.
 pub struct RpcUrl(Uri);
 
@@ -26,6 +32,15 @@ impl RpcUrl {
     /// The error shows the host at most, and nothing of what has none.
     fn parse(url: &str) -> Result<RpcUrl, String> {
         const NOT_A_URL: &str = ": not an https URL";
+        // Asked of the text: a `/` or `?` in a password ends the authority before the `@`,
+        // and what stands before it then parses as the host.
+        if url.contains('@') {
+            return Err(": must not hold a user name or password (no @)".to_owned());
+        }
+        // The parser drops a `#` and all after it, which would cut a key short.
+        if url.contains('#') {
+            return Err(": must not hold a #".to_owned());
+        }
         let uri: Uri = url.parse().map_err(|_| NOT_A_URL)?;
         // Without a scheme a bare word parses as a host, and the word may be the key.
         let host = match (uri.scheme(), uri.host()) {
@@ -35,8 +50,14 @@ impl RpcUrl {
         if uri.scheme() != Some(&Scheme::HTTPS) {
             return Err(format!(" ({host}): must be https"));
         }
-        if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
-            return Err(format!(" ({host}): must not hold a user name or password"));
+        // The parser also takes what is no port, and gives none for it.
+        let after = uri
+            .authority()
+            .and_then(|a| a.as_str().strip_prefix(host))
+            .unwrap_or_default();
+        let port = after.strip_prefix(':').filter(|p| !p.starts_with('+'));
+        if !after.is_empty() && !port.is_some_and(|p| p.parse::<u16>().is_ok_and(|p| p != 0)) {
+            return Err(format!(" ({host}): the port must be 1 to 65535"));
         }
         Ok(RpcUrl(uri))
     }
@@ -120,16 +141,27 @@ impl Keys {
             ))
         });
         let pay_to = self.pay_to();
-        let asset = self.string("asset").and_then(|asset| {
-            Address::parse(&asset)
-                .or_else(|| self.problem("asset must be 0x followed by 40 hex digits".to_owned()))
-        });
+        let asset = self
+            .string("asset")
+            .and_then(|asset| self.address("asset", &asset));
         let asset_name = self.filled("asset_name");
         let asset_version = self.filled("asset_version");
+        let rpc_file = self.table.get("rpc_file").and_then(Value::as_str);
+        let rpc_file = rpc_file.map(PathBuf::from);
         let rpc = self.rpc();
         let key_file = self.path("key_file");
         let state_dir = self.path("state_dir");
-        let socket = self.path("socket");
+        // The helper may write in its state directory, so no secret belongs there.
+        for (key, secret) in [("key_file", &key_file), ("rpc_file", &rpc_file)] {
+            if let (Some(secret), Some(state_dir)) = (secret, &state_dir)
+                && secret.starts_with(state_dir)
+            {
+                self.problems.push(format!(
+                    "{key} must not be inside state_dir: the helper may write there"
+                ));
+            }
+        }
+        let socket = self.socket();
         let client_user = if self.table.contains_key("client_user") {
             self.filled("client_user")
         } else {
@@ -148,8 +180,22 @@ impl Keys {
         });
         let max_gas_per_day = self.amount("max_gas_per_day_eth");
         let low_gas = self.amount("low_gas_eth");
+        if let (Some(fee), Some(day)) = (max_fee_per_payment, max_gas_per_day)
+            && day < fee
+        {
+            self.problems
+                .push("max_gas_per_day_eth must be at least max_fee_per_payment_eth".to_owned());
+        }
         for key in std::mem::take(&mut self.table).keys() {
-            self.problems.push(format!("unknown key {key:?}"));
+            let plain = (1..=MAX_NAME).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            self.problems.push(if plain {
+                format!("unknown key \"{key}\"")
+            } else {
+                "unknown key (its name is not shown)".to_owned()
+            });
         }
 
         match (
@@ -247,7 +293,34 @@ impl Keys {
         if !path.is_absolute() {
             return self.problem(format!("{key} must be an absolute path"));
         }
+        // Paths are compared as written, which `..` would defeat.
+        if path.components().any(|c| c == Component::ParentDir) {
+            return self.problem(format!("{key} must not hold \"..\""));
+        }
         Some(path)
+    }
+
+    fn socket(&mut self) -> Option<PathBuf> {
+        let socket = self.path("socket")?;
+        if socket.as_os_str().len() > MAX_SOCKET {
+            return self.problem(format!("socket must be at most {MAX_SOCKET} bytes"));
+        }
+        // anvil is let into the socket's whole directory.
+        if socket.file_name().is_none() || socket.parent() == Some(Path::new("/")) {
+            return self.problem("socket must name a file in a directory below /".to_owned());
+        }
+        Some(socket)
+    }
+
+    /// The zero address is nobody's: money sent there is gone.
+    fn address(&mut self, name: &str, written: &str) -> Option<Address> {
+        match Address::parse(written) {
+            None => self.problem(format!("{name} must be 0x followed by 40 hex digits")),
+            Some(Address(bytes)) if bytes == [0; 20] => {
+                self.problem(format!("{name} must not be the zero address"))
+            }
+            address => address,
+        }
     }
 
     fn pay_to(&mut self) -> Option<Vec<Address>> {
@@ -257,13 +330,7 @@ impl Keys {
         }
         let mut addresses = Vec::new();
         for (i, address) in written.iter().enumerate() {
-            match Address::parse(address) {
-                Some(address) => addresses.push(address),
-                None => self.problems.push(format!(
-                    "pay_to entry {} must be 0x followed by 40 hex digits",
-                    i + 1
-                )),
-            }
+            addresses.extend(self.address(&format!("pay_to entry {}", i + 1), address));
         }
         Some(addresses)
     }
@@ -275,12 +342,17 @@ impl Keys {
             // A TOML number is a float, which does not hold these amounts exactly.
             _ => None,
         };
-        wei.or_else(|| {
-            self.problem(format!(
+        let Some(wei) = wei else {
+            return self.problem(format!(
                 "{key} must be a quoted amount of ETH such as \"0.000005\", with at most 18 \
                  decimal places"
-            ))
-        })
+            ));
+        };
+        // A guard against a typing slip; none of these is near it.
+        if wei > WEI_PER_ETH {
+            return self.problem(format!("{key} must not be above 1 ETH"));
+        }
+        Some(wei)
     }
 
     fn rpc(&mut self) -> Option<Vec<RpcUrl>> {

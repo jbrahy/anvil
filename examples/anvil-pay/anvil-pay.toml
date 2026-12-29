@@ -18,7 +18,7 @@ socket = "/run/anvil-pay/pay.sock"      # where anvil asks
 client_user = "anvil"                   # the only user served
 
 # Gas, in ETH. The first two limit what you can lose, the third is when you are warned. None
-# has a default: choose them yourself.
+# has a default: choose them yourself. None may be above 1 ETH.
 # A payment cost about 0.0000006 ETH on 2026-12-28.
 
 # The most one payment's transaction may cost. A payment that would cost more is refused.

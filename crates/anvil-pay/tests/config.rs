@@ -198,7 +198,7 @@ fn amounts_parse_exactly() {
         ("0.000005", 5_000_000_000_000),
         ("0.000000000000000001", 1),
         ("1", 1_000_000_000_000_000_000),
-        ("12.5", 12_500_000_000_000_000_000),
+        ("0.5", 500_000_000_000_000_000),
         ("0", 0),
     ] {
         assert_eq!(amount(&format!("\"{written}\"")), Ok(wei), "{written}");
@@ -314,7 +314,7 @@ fn rpc_needs_https_and_distinct_hosts() {
     one_problem(&rpc("\"https:///x\""), "not an https URL");
     one_problem(
         &rpc("\"https://me@one.example/\""),
-        "(one.example): must not hold a user name",
+        "1: must not hold a user name",
     );
     for second in ["https://ONE.example/other", "https://one.example:8443/"] {
         one_problem(
@@ -359,6 +359,30 @@ fn an_rpc_key_is_never_shown() {
         with("rpc", &format!("rpc = [\"{KEY}\"]")),
         with("rpc", &format!("rpc = [\"https//one.example/{KEY}\"]")),
         with("rpc", &format!("rpc = [\"https://{KEY}@one.example/\"]")),
+        // A `/` or `?` in a password ends the authority before the `@`, so the user name
+        // parses as the host.
+        with(
+            "rpc",
+            &format!("rpc = [\"https://{KEY}user:pa/ss@host.example/\"]"),
+        ),
+        with(
+            "rpc",
+            &format!("rpc = [\"https://{KEY}user:pa?ss@host.example/\"]"),
+        ),
+        with(
+            "rpc",
+            &format!("rpc = [\"https://{KEY}user:123/ss@host.example/\"]"),
+        ),
+        with(
+            "rpc",
+            &format!(
+                "rpc = [\"https://{KEY}user:pa/ss@host.example/\", \
+                 \"https://{KEY}user:pa/ss@host.example/\"]"
+            ),
+        ),
+        with("rpc", &format!("rpc = [\"https://one.example/{KEY}#x\"]")),
+        format!("{GOOD}\"https://one.example/{KEY}\" = 1\n"),
+        format!("{GOOD}{KEY}{} = 1\n", "a".repeat(32)),
         with("rpc", &format!("rpc = \"https://one.example/{KEY}\"")),
         with(
             "rpc",
@@ -396,6 +420,189 @@ fn a_file_that_is_not_toml_is_named_by_its_line() {
     one_problem(&format!("{GOOD}nonsense\n"), "not valid TOML at line 13");
     let missing = Config::load("/nonexistent/anvil-pay.toml".as_ref()).expect_err("read");
     assert!(missing.len() == 1 && missing[0].contains("/nonexistent/anvil-pay.toml"));
+}
+
+/// Regression caught: a password's `/` or `?` hiding the `@`, so that the user name is taken
+/// for the host, accepted, and shown.
+#[test]
+fn an_at_sign_anywhere_is_refused() {
+    for url in [
+        "https://user:pa/ss@host.example/",
+        "https://user:pa?ss@host.example/",
+        "https://user:123/ss@host.example/",
+        "https://one.example/?mail=a@b",
+    ] {
+        let found = problems(&with("rpc", &format!("rpc = [\"{url}\"]")));
+        assert_eq!(
+            found,
+            ["rpc entry 1: must not hold a user name or password (no @)"],
+            "{url}"
+        );
+    }
+}
+
+/// Regression caught: a port that is not one, which a connector would replace with 443, or
+/// a `#` and all after it dropped from a key without a word.
+#[test]
+fn a_bad_port_or_a_fragment_is_refused() {
+    let rpc = |url: &str| with("rpc", &format!("rpc = [\"{url}\"]"));
+    for port in [":99999", ":65536", ":abc", ":", ":0", ":+80"] {
+        for host in ["one.example", "[::1]"] {
+            let found = problems(&rpc(&format!("https://{host}{port}/x")));
+            assert!(
+                found.len() == 1
+                    && (found[0].contains("port must be 1 to 65535")
+                        || found[0].contains("not an https URL")),
+                "{host}{port}: {found:?}"
+            );
+        }
+    }
+    one_problem(
+        &rpc("https://one.example:99999/"),
+        "(one.example): the port",
+    );
+    for url in [
+        "https://one.example:1/",
+        "https://[::1]:65535",
+        "https://[::1]",
+    ] {
+        assert!(load(&rpc(url)).is_ok(), "{url}");
+    }
+    one_problem(&rpc("https://one.example/key#rest"), "must not hold a #");
+}
+
+/// Regression caught: a day budget under which the dearest payment allowed never fits.
+#[test]
+fn the_day_must_cover_one_payment() {
+    let day = |eth: &str| {
+        with(
+            "max_gas_per_day_eth",
+            &format!("max_gas_per_day_eth = \"{eth}\""),
+        )
+    };
+    assert!(load(&day("0.000005")).is_ok(), "equal");
+    one_problem(
+        &day("0.000004999999999999"),
+        "max_gas_per_day_eth must be at least max_fee_per_payment_eth",
+    );
+}
+
+/// Regression caught: a typing slip that puts far more at stake than was meant.
+#[test]
+fn an_amount_above_one_eth_is_refused() {
+    for key in [
+        "max_fee_per_payment_eth",
+        "max_gas_per_day_eth",
+        "low_gas_eth",
+    ] {
+        let text = [
+            "max_fee_per_payment_eth",
+            "max_gas_per_day_eth",
+            "low_gas_eth",
+        ]
+        .iter()
+        .fold(GOOD.to_owned(), |text, k| {
+            let eth = if *k == key {
+                "1.000000000000000001"
+            } else {
+                "1"
+            };
+            text.lines()
+                .map(|l| {
+                    if l.starts_with(k) {
+                        format!("{k} = \"{eth}\"\n")
+                    } else {
+                        format!("{l}\n")
+                    }
+                })
+                .collect()
+        });
+        one_problem(&text, &format!("{key} must not be above 1 ETH"));
+    }
+}
+
+/// Regression caught: a socket path the system cannot bind, or a socket in `/`, whose whole
+/// directory anvil would be let into.
+#[test]
+fn a_socket_path_that_cannot_serve_is_refused() {
+    let socket = |path: &str| with("socket", &format!("socket = \"{path}\""));
+    let of = |len: usize| format!("/run/{}", "s".repeat(len - 5));
+    assert!(load(&socket(&of(100))).is_ok());
+    one_problem(&socket(&of(101)), "socket must be at most 100 bytes");
+    for path in ["/", "/pay.sock", "//pay.sock"] {
+        one_problem(
+            &socket(path),
+            "socket must name a file in a directory below /",
+        );
+    }
+}
+
+/// Regression caught: a payment to, or in, the address nobody holds.
+#[test]
+fn the_zero_address_is_refused() {
+    let zero = format!("0x{}", "0".repeat(40));
+    one_problem(
+        &with("pay_to", &format!("pay_to = [\"{zero}\"]")),
+        "pay_to entry 1 must not be the zero address",
+    );
+    one_problem(
+        &with("asset", &format!("asset = \"{zero}\"")),
+        "asset must not be the zero address",
+    );
+}
+
+/// Regression caught: a secret where the confined helper may read and write.
+#[test]
+fn a_secret_inside_state_dir_is_refused() {
+    let key = |path: &str| with("key_file", &format!("key_file = \"{path}\""));
+    for path in [
+        "/nonexistent/state/gas.key",
+        "/nonexistent//state/./sub/gas.key",
+        "/nonexistent/state",
+    ] {
+        one_problem(&key(path), "key_file must not be inside state_dir");
+    }
+    assert!(load(&key("/nonexistent/state-keys/gas.key")).is_ok());
+    for name in ["key_file", "state_dir", "socket"] {
+        one_problem(
+            &with(name, &format!("{name} = \"/nonexistent/x/../y\"")),
+            &format!("{name} must not hold \"..\""),
+        );
+    }
+    one_problem(
+        &with("rpc", "rpc_file = \"/nonexistent/x/../rpc\""),
+        "rpc_file must not hold \"..\"",
+    );
+
+    let dir = dir();
+    let rpc = dir.path().join("rpc");
+    fs::write(&rpc, "https://one.example/\n").unwrap();
+    fs::set_permissions(&rpc, fs::Permissions::from_mode(0o600)).unwrap();
+    let text = with("rpc", &format!("rpc_file = \"{}\"", rpc.display()))
+        .replace("/nonexistent/state", &dir.path().display().to_string());
+    one_problem(&text, "rpc_file must not be inside state_dir");
+}
+
+/// Regression caught: a secret written as a key's name reaching a log.
+#[test]
+fn only_a_plain_unknown_key_is_named() {
+    let long = "a".repeat(40);
+    one_problem(
+        &format!("{GOOD}{long} = 1\n"),
+        &format!("unknown key \"{long}\""),
+    );
+    for name in [
+        format!("{long}a"),
+        "\"a b\"".to_owned(),
+        "\"a.b\"".to_owned(),
+        "\"\"".to_owned(),
+    ] {
+        assert_eq!(
+            problems(&format!("{GOOD}{name} = 1\n")),
+            ["unknown key (its name is not shown)"],
+            "{name}"
+        );
+    }
 }
 
 fn validate(text: &str, dir: &TempDir) -> Output {
