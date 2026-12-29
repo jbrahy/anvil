@@ -5,7 +5,7 @@ confirms each transfer on chain. The required run goes through our own helper,
 [`anvil-pay`](anvil-pay.md): pay, fetch again free, restart the helper while anvil keeps running, pay
 again. With a `cdp.key` it also does stage 2 below. Last, it does stages 1 and 3 through x402.org as
 an extra: it is reported and cannot fail the check, and the last line says whether it `ran and
-passed`, `ran and FAILED` or `did not run`. After each payment the same client and wallet ask for the same URL again: it must get the page
+passed`, `ran and FAILED` or `did not run`; it also says whether the Coinbase stage ran. After each payment the same client and wallet ask for the same URL again: it must get the page
 with the first payment's transaction, the access log must say `repeat`, and the payer's balance must
 not move (a lagging node can pass that last check, so it is not proof by itself; the transaction
 and the log counts are what show a second charge). That is the [second way back](running.md#the-two-ways-back), a new payment from the same

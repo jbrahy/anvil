@@ -15,6 +15,8 @@ If something is wrong now, start here:
 | `line N is damaged` | [A damaged journal](#a-damaged-journal). Do not delete anything |
 | The gas key may be known to somebody else | [The key leaked](#the-key-leaked) |
 | A customer wants money back | [Refunds](#refunds) |
+| The host is being restored or rebuilt | [Restoring a host from a backup](#restoring-a-host-from-a-backup) before you start anything |
+| You are about to restart or upgrade anvil | [Pending payments first](#before-restarting-or-upgrading-anvil) |
 
 ## Set up
 
@@ -39,10 +41,10 @@ systemd**. anvil is taken to run as user `anvil` with group `anvil`; check with
    sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key
    ```
 
-3. Write the config, then check it:
+3. Write the config, then check it. The first line leaves a config that is already there alone:
 
    ```bash
-   sudo install -o root -g anvil-pay -m 0640 examples/anvil-pay/anvil-pay.toml /etc/anvil-pay/anvil-pay.toml
+   sudo test -e /etc/anvil-pay/anvil-pay.toml || sudo install -o root -g anvil-pay -m 0640 examples/anvil-pay/anvil-pay.toml /etc/anvil-pay/anvil-pay.toml
    sudoedit /etc/anvil-pay/anvil-pay.toml
    sudo anvil-pay validate /etc/anvil-pay/anvil-pay.toml
    ```
@@ -88,6 +90,9 @@ systemd**. anvil is taken to run as user `anvil` with group `anvil`; check with
    sudo systemctl restart anvil
    ```
 
+   If anvil already sells pages, [look for pending payments first](#before-restarting-or-upgrading-anvil):
+   a restart can lead such a customer to pay twice.
+
    A restart, not a reload: anvil's sandbox is built at start. What anvil does with the socket is in
    [running.md](running.md#a-payment-helper-on-this-host).
 
@@ -106,21 +111,31 @@ sudo -u anvil-pay anvil-pay status /etc/anvil-pay/anvil-pay.toml
 ```
 
 ```text
-wallet 0xaEbfB65e99716C7AFaf3544eB76cE4FFB39Cd858
-gas balance: 0 ETH (LOW, below 0.00002 ETH)
+wallet 0x7a8Dc8097355645659E0A8751F966052DB16cDb6
+gas balance: 0 ETH (LOW, below 0.0002 ETH)
 payments today: 0
-gas today: 0 ETH of 0.00005 ETH
-provider sepolia.base.org: ok, block 78025387
-provider base-sepolia-rpc.publicnode.com: ok, block 78025389
+gas today: 0 ETH of 0.0005 ETH
+provider sepolia.base.org: ok, block 78031730
+provider base-sepolia-rpc.publicnode.com: ok, block 78031732
 open payments: 0
+not yet final: 0
 ```
 
-It exits 1 when you should act: low gas, a `STUCK` line (new payments wait), a gas balance it
-cannot learn (providers), or a config, key or journal it cannot read. It changes nothing, so a
-monitor can run it beside the helper. "Today" is the UTC day.
+It exits 1 when you should act:
 
-**`status` does not look whether the helper runs.** With a funded wallet, one that is stopped,
-refused to start or was given up by systemd still gets exit 0: that is what `is-active` is for.
+- low gas, or a gas balance it cannot learn (providers);
+- `DAILY LIMIT`: less than `max_fee_per_payment_eth` is left of today's gas, so new payments are
+  refused, or soon will be;
+- `STUCK`: new payments wait;
+- `NOT FOLLOWED`: payments are open and no running helper holds the journal;
+- a config, key or journal it cannot read.
+
+It changes nothing, so a monitor can run it beside the helper. "Today" is the UTC day. `not yet
+final` counts payments that have ended and could still be undone by the chain.
+
+**`status` does not look whether the helper runs**, unless payments are open. With a funded wallet
+and nothing open, one that is stopped, refused to start or was given up by systemd still gets exit
+0: that is what `is-active` is for.
 
 **Nor can it see a helper that has stopped taking payments on a fault** (a full disk, say). That is
 logged once, so search everything since the current start. Nothing printed is good:
@@ -129,10 +144,11 @@ logged once, so search everything since the current start. Nothing printed is go
 sudo journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value anvil-pay)" | grep -E 'ERROR .*restart'
 ```
 
-The other lines that need you are marked `ERROR` too:
+Sales refused at the limits, a helper still waiting for its providers, and the other lines that need
+you:
 
 ```bash
-sudo journalctl -u anvil-pay --since -10min | grep ' ERROR '
+sudo journalctl -u anvil-pay --since -10min | grep -E 'settle (daily_limit|fee_too_high) |not started| ERROR '
 ```
 
 ### Log lines
@@ -142,10 +158,10 @@ The amount is in the token's smallest unit (10000 is 0.01 USDC).
 
 | Line holds | What to do |
 |---|---|
-| `ERROR the journal could not be written, restart` or `ERROR a fault in writing the journal` | No new payment is taken. Check the disk (`df -h /var/lib/anvil-pay`), then `sudo systemctl restart anvil-pay` |
+| `ERROR the journal could not be written, restart` or `ERROR a fault in writing the journal` | No new payment is taken. Check the disk (`df -h /var/lib/anvil-pay`). If it is full, free space elsewhere: **never delete a `payments-*` file**. Then `sudo systemctl restart anvil-pay` |
 | `ERROR the follow-up stopped on a fault` | Restart it. Keep the log and report it |
 | `ERROR the providers name another chain or token` | New payments are refused until they agree. Check the named provider |
-| `ERROR ... another program uses this key` or `ERROR another program used the key` | Find and stop it, or [move to a new key](#move-to-a-new-key) (if the helper no longer starts, steps 2 and 3 only) |
+| `ERROR ... another program uses this key` or `ERROR another program used the key` | Find and stop it, or [move to a new key](#move-to-a-new-key) (if the helper no longer starts, [at once](#at-once)) |
 | `ERROR transaction number N of the gas wallet is used and the providers know none of ours` | Look up the named authorization and hashes on the chain before refunding or asking the customer to pay again |
 | `ERROR the number of payer ... has been used and none of its transactions is known` | Another program uses the key, or both providers are behind |
 | `ERROR transaction number N of the gas wallet is missing from the chain` | The helper sends it again by itself. If it repeats for many minutes, check the providers |
@@ -166,15 +182,26 @@ The amount is in the token's smallest unit (10000 is 0.01 USDC).
 with its reason: the customer gets it as `error` in the 402, and anvil's access log says only
 `"x402":"invalid"`.
 
+**Look at the chain before you ask anyone to pay again** for these. The money may already have
+moved:
+
+| Reason | Means |
+|---|---|
+| `already_used` (verify only) | The journal already holds this authorization: an earlier request signed it, and it may have been collected |
+| `payment_would_fail` | The chain says the transfer would fail: too little USDC, **or the authorization has already been used** |
+| `invalid_transaction_nonce_already_used` | The authorization was used by another transaction, or belongs to another request. `tx=` can be `-` |
+
+Open the payer's address on `https://sepolia.basescan.org`, under token transfers, and look for one
+to your `pay_to` of that amount. [Reading the journal](#reading-the-journal) shows what the helper
+signed for them.
+
 These sign nothing and name no transaction, so the customer may try again:
 
 | Reason | Means | What to do |
 |---|---|---|
 | `invalid_payment` | Not a payment this helper collects: network, asset, name, version, `pay_to`, amount or time window | Compare anvil's `[x402]` with the helper's config. If they match, the client is at fault |
-| `already_used` (verify only) | The journal already holds this authorization | Nothing |
 | `invalid_signature` | Not signed by the payer it names | Nothing |
 | `unsupported_signature` | A smart wallet's signature | Nothing: not supported |
-| `payment_would_fail` | The chain says the transfer would fail: too little USDC, or the authorization is used | Nothing |
 | `payer_blocked` | This payer's earlier transaction failed on chain by their doing | Lifts after 1 hour |
 | `insufficient_funds` | The payer's balance does not cover this and their open payments | Nothing |
 | `chain_unavailable` | The providers do not answer, do not agree, or name another chain or token | Check the providers |
@@ -190,7 +217,6 @@ With a `tx=` hash in the line, a transaction was signed:
 |---|---|---|
 | `settlement_pending` | Sent, outcome not yet known | Wait. anvil asks again |
 | `transaction_failed` | It failed on chain, or was cancelled | Check the hash if the customer complains |
-| `invalid_transaction_nonce_already_used` | This authorization was used by another transaction, or belongs to another request | Check the hash, and count the payer's transfers, before refunding |
 
 ## Gas and the daily limit
 
@@ -222,7 +248,8 @@ The line is `anvil-pay: cannot run: <why>`, or an `ERROR` above it.
 | Exit status | Why | systemd |
 |---|---|---|
 | 78 | Config, `rpc_file` or key wrong; key or config inside `state_dir`; no such `client_user`; journal damaged, of another wallet or chain, or its directory open to others; the wallet is ahead of the journal | Stays stopped. Fix it, then `sudo systemctl start anvil-pay` |
-| 1 | No trust roots, journal in use or disk error, socket cannot be made, sandbox, a fault, providers naming another chain or token | Starts again every 10 s, at most 60 times an hour |
+| 1 | No trust roots, journal in use or disk error, a journal file readable by others (`chmod 600` it), socket cannot be made, sandbox, a fault, providers naming another chain or token | Starts again every 10 s, at most 60 times an hour |
+| 226 (`NAMESPACE`, from systemd, no `anvil-pay:` line) | `/run/anvil-pay` or the state directory's path is missing | For the socket's directory: `sudo systemd-tmpfiles --create /etc/tmpfiles.d/anvil-pay.conf`, then start it |
 
 After 60 tries systemd gives up: fix the cause, then
 `sudo systemctl reset-failed anvil-pay && sudo systemctl start anvil-pay`.
@@ -230,40 +257,101 @@ After 60 tries systemd gives up: fix the cause, then
 Providers that do not answer do not stop it: it listens, refuses payments and tries again.
 
 **The wallet is ahead of the journal** means another program sent with this key, or a line of the
-journal was lost. Stop the other program, then do steps 2 and 3 of
-[Move to a new key](#move-to-a-new-key) (step 1 cannot work while the helper does not start) and
-check on the chain the payments the old record leaves open.
+journal was lost. Stop the other program, then [move to a new key at once](#at-once) and check
+on the chain the payments the old record leaves open.
 
 ## Move to a new key
 
-The journal belongs to one wallet, so a new key starts a new, empty record. Keep the old one.
+The journal belongs to one wallet, so a new key starts a new, empty record. The old key and record
+are kept. A planned move takes about half an hour; if the helper no longer starts or the key is
+known to others, go to [At once](#at-once).
 
-1. Stop the service, so nothing new starts, and look:
+**A customer who paid and is still waiting for the page when the record changes may pay twice.**
+[See who is waiting](#before-restarting-or-upgrading-anvil) first.
+
+1. Save what is open now:
+
+   ```bash
+   sudo -u anvil-pay anvil-pay status /etc/anvil-pay/anvil-pay.toml | sudo tee "/etc/anvil-pay/status.$(date +%F-%H%M%S)"
+   ```
+
+2. Stop new sales but keep following the old ones. Wait until it says `open payments: 0`. Then note
+   your two limits, set both `max_fee_per_payment_eth` and `max_gas_per_day_eth` to
+   `"0.00000000000015"`, and restart:
+
+   ```bash
+   sudoedit /etc/anvil-pay/anvil-pay.toml
+   sudo anvil-pay validate /etc/anvil-pay/anvil-pay.toml && sudo systemctl restart anvil-pay
+   ```
+
+   New payments are now refused (`fee_too_high` or `daily_limit`), and customers are not charged.
+
+3. Wait until payments are **final**, not only ended: run `status` until it says both
+   `open payments: 0` and `not yet final: 0`, about 30 minutes. (It also says `DAILY LIMIT`, which
+   is expected here.) If a payment stays open, put your limits back, restart, let the helper free
+   it, and do step 2 again.
+
+4. Stop the service, then set the old key and record aside. The block does nothing while the
+   helper runs, and never writes over an earlier backup:
 
    ```bash
    sudo systemctl stop anvil-pay
-   sudo -u anvil-pay anvil-pay status /etc/anvil-pay/anvil-pay.toml
    ```
-
-   If it does not say `open payments: 0`, start it again, wait, and repeat.
-
-2. Set the old key and record aside, and make a new key. Use today's date in both names, and
-   check first that neither exists, or an earlier backup is written over:
 
    ```bash
-   sudo ls -d /etc/anvil-pay/gas.key.2027-01-31 /var/lib/anvil-pay.2027-01-31   # both: No such file
-   sudo mv /etc/anvil-pay/gas.key /etc/anvil-pay/gas.key.2027-01-31
-   sudo mv /var/lib/anvil-pay /var/lib/anvil-pay.2027-01-31
-   sudo anvil-pay new-key /etc/anvil-pay/gas.key
-   sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key
+   S=$(date +%F-%H%M%S)
+   ! systemctl is-active --quiet anvil-pay &&
+   sudo test -f /etc/anvil-pay/gas.key && sudo test -d /var/lib/anvil-pay &&
+   sudo test ! -e "/etc/anvil-pay/gas.key.$S" && sudo test ! -e "/var/lib/anvil-pay.$S" &&
+   sudo mv -nT /etc/anvil-pay/gas.key "/etc/anvil-pay/gas.key.$S" &&
+   sudo mv -nT /var/lib/anvil-pay "/var/lib/anvil-pay.$S" &&
+   echo "the old key and record now end in .$S"
    ```
 
-3. Fund the new address, then `sudo systemctl start anvil-pay` (systemd makes the state directory
-   again).
+5. Make the new key. It refuses to write over one:
 
-With the record go today's gas count and the blocked payers, and a customer who paid and still
-waits for the page may be refused it: check the old record ([Refunds](#refunds)). Test ETH left in
-the old wallet stays there unless you import the old key into a wallet.
+   ```bash
+   sudo anvil-pay new-key /etc/anvil-pay/gas.key && sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key
+   ```
+
+6. Put your two limits back, fund the new address, and `sudo systemctl start anvil-pay` (systemd
+   makes the state directory again).
+
+With the record go today's gas count and the blocked payers. Test ETH left in the old wallet stays
+there unless you import the old key into a wallet.
+
+### At once
+
+1. If it still starts, save what is open (on a damaged journal this prints only the error), then
+   stop it:
+
+   ```bash
+   sudo -u anvil-pay anvil-pay status /etc/anvil-pay/anvil-pay.toml | sudo tee "/etc/anvil-pay/status.$(date +%F-%H%M%S)"
+   sudo systemctl stop anvil-pay
+   ```
+
+2. Set the old key and record aside:
+
+   ```bash
+   S=$(date +%F-%H%M%S)
+   ! systemctl is-active --quiet anvil-pay &&
+   sudo test -f /etc/anvil-pay/gas.key && sudo test -d /var/lib/anvil-pay &&
+   sudo test ! -e "/etc/anvil-pay/gas.key.$S" && sudo test ! -e "/var/lib/anvil-pay.$S" &&
+   sudo mv -nT /etc/anvil-pay/gas.key "/etc/anvil-pay/gas.key.$S" &&
+   sudo mv -nT /var/lib/anvil-pay "/var/lib/anvil-pay.$S" &&
+   echo "the old key and record now end in .$S"
+   ```
+
+3. Make the new key:
+
+   ```bash
+   sudo anvil-pay new-key /etc/anvil-pay/gas.key && sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key
+   ```
+
+4. Fund the new address and `sudo systemctl start anvil-pay`.
+5. Check on the chain every payment the old record leaves open or not yet final
+   ([Reading the journal](#reading-the-journal), in `/var/lib/anvil-pay.<date>`). Customers waiting
+   for those pages may pay twice: [refund](#refunds) them.
 
 ## The key leaked
 
@@ -271,9 +359,11 @@ the old wallet stays there unless you import the old key into a wallet.
 payer to your `pay_to` by the payer's own signature, which the key cannot change. Its holder can
 spend the gas wallet, and by using it can stop your sales.
 
-Do not wait for open payments: stop the service and do steps 2 and 3 of
-[Move to a new key](#move-to-a-new-key) at once. Afterwards look in the old record for payments that
-were still open, and check each on the chain.
+Whoever has it can also cancel a pending transaction of yours, or send another in its place. And a
+payer's signature in a transaction that is not mined yet can be seen and sent by somebody else: the
+money still goes to your `pay_to`, but the helper may not learn that the page is owed.
+
+Do not wait for open payments: [move to a new key at once](#at-once).
 
 ## Reading the journal
 
@@ -287,13 +377,21 @@ The record of every payment is in `/var/lib/anvil-pay/payments-YYYY-MM.jsonl`, o
 | `ended` | How it ended: `how` is `paid`, `failed`, `used_elsewhere` or `cancelled` | `number`, `hash`, `cost` (wei of gas) |
 | `final` | Looked at again once final: `there` false means the record is wrong, see the log | `number`, `there` |
 
-The first line of a month's file is a summary that carries the unfinished payments over.
+The first line of a month's file is a summary: it repeats every payment the helper still remembered
+when the month turned, of all payers together. It has no `"e"`, so the search below skips it and
+finds each payment in the month it was signed.
 
-Find a payer's payments (the address in lower case), then what became of number 7:
+Find the numbers of one payer's payments: put their address after `A=`. Then what became of one of
+them: put its number after `N=`.
 
 ```bash
-sudo grep -rh '"from":"0x4a62316623ad457f02cdc5d997ded67a383ec569"' /var/lib/anvil-pay | grep -o '"number":[0-9]*'
-sudo grep -rhE '"e":"(ended|final)".*"number":7,' /var/lib/anvil-pay
+A=PAYER
+sudo grep -rh '"e":"signed"' /var/lib/anvil-pay | grep -i "\"from\":\"${A:?}\"" | grep -o '"number":[0-9]*'
+```
+
+```bash
+N=NUMBER
+sudo grep -rhE "\"e\":\"(ended|final)\".*\"number\":${N:?}," /var/lib/anvil-pay
 ```
 
 ## Refunds
@@ -310,48 +408,110 @@ The helper never sends money back. Refund by hand, from the wallet that received
 
 The helper refuses to start when its payment record does not read correctly. Paid pages stop
 working until this is fixed; nothing is lost by waiting. **Do not delete, move, rename or edit any
-file in the state directory**, except as in step 8. Without the record the helper forgets payments
+file in the state directory**, except by step 7. Without the record the helper forgets payments
 still open, what was spent today and who is blocked.
 
 The error names a file and a line number, for example `payments-2027-01.jsonl: line 57 is damaged`.
 A half line left by a crash is dropped by itself and does not cause this.
 
 1. Stop the service and note the time: `sudo systemctl stop anvil-pay`
-2. Keep a copy: `sudo cp -a /var/lib/anvil-pay /var/lib/anvil-pay.damaged`
-3. Count the lines of the named file: `sudo grep -c '' /var/lib/anvil-pay/payments-2027-01.jsonl`
-4. **Do not cut anything** and get help if any of these is true:
-   - the line number in the error is not the count from step 3 (the damage is not in the last line);
+2. Wait 24 hours. After that, a payment recorded in the damaged line can no longer charge anyone
+   who has not been charged already. Do the rest in one shell.
+3. Put the file name after `F=` and the line number after `N=`, then keep a copy. Every run makes a
+   new directory. It stops if a line has been cut here before:
+
+   ```bash
+   F=FILE
+   N=LINE
+   W=/var/lib/anvil-pay.repair-$(date +%F-%H%M%S)
+   [ -z "$(sudo sh -c 'ls -d /var/lib/anvil-pay.repair-*/real-file-cut 2>/dev/null')" ] &&
+   ! systemctl is-active --quiet anvil-pay &&
+   sudo mkdir "$W" &&
+   sudo cp -aT /var/lib/anvil-pay "$W/damaged" &&
+   echo "copy kept in $W"
+   ```
+
+   If it prints nothing, stop and get help.
+4. **Do not cut anything** and get help if any of these is true. Look with
+   `sudo grep -c '' "/var/lib/anvil-pay/$F"` and `sudo ls /var/lib/anvil-pay`:
+   - the line number in the error is not the count of lines (the damage is not in the last line);
    - the line number is 1;
    - the named file is not the newest one (latest year and month);
    - the error says `neither it nor the newer file has a first line`.
-5. Wait 24 hours from step 1. After that, a payment recorded in the damaged line can no longer
-   charge anyone who has not been charged already.
-6. Make a trial copy without the last line:
+5. Make a trial copy without the last line. It exists only if the cut was made:
 
    ```bash
-   sudo cp -a /var/lib/anvil-pay /var/lib/anvil-pay.trial
-   sudo sed -i '$d' /var/lib/anvil-pay.trial/payments-2027-01.jsonl
+   sudo cp -aT "${W:?}/damaged" "$W/cutting" &&
+   [ "$(sudo grep -c '' "$W/cutting/${F:?}")" = "${N:?}" ] && [ "$N" -gt 1 ] &&
+   sudo sed -i '$d' "$W/cutting/$F" &&
+   sudo mv -nT "$W/cutting" "$W/trial" &&
+   echo "trial copy is cut"
    ```
 
-7. Open the gas wallet on the explorer, `https://sepolia.basescan.org/address/WALLET`. For each of
+6. Open the gas wallet on the explorer, `https://sepolia.basescan.org/address/WALLET`. For each of
    the 16 newest **outgoing** transactions, including those to itself (`SELF`), and any shown as
-   pending, copy its hash and run, with the hash in lower case:
+   pending, put its whole hash after `H=` and run:
 
    ```bash
-   sudo grep -rl HASH /var/lib/anvil-pay.trial
+   H=HASH
+   [ "${#H}" = 66 ] && sudo grep -rli "$H" "${W:?}/trial"
    ```
 
    A file name must be printed for every one. A wallet that has sent fewer than 16: check all.
    If any hash prints nothing, the damaged line is the only record of a transaction that was sent.
-   **Do not cut it.** Get help.
-8. All found: cut the line in the real file, as the helper's user:
-   `sudo -u anvil-pay sed -i '$d' /var/lib/anvil-pay/payments-2027-01.jsonl`
-9. Start it and look: `sudo systemctl start anvil-pay`, then `sudo journalctl -u anvil-pay -n 50`.
-   If it reports damage again, **do not cut a second line**. Get help.
-10. Keep `/var/lib/anvil-pay.damaged`. Remove the trial copy when done:
-    `sudo rm -r /var/lib/anvil-pay.trial`
+   **Do not cut.** Get help.
+7. All found: cut the line in the real file, as the helper's user. A second paste does nothing:
 
-When the line cannot be cut, the last resort is the owner's decision: keep the old directory as it
-is, wait 24 hours, and do steps 2 and 3 of [Move to a new key](#move-to-a-new-key). The token itself refuses to collect
-one signed payment twice, but the record starts over, and a customer who paid and is still waiting
-for a page may be refused it, or pay a second time for it.
+   ```bash
+   sudo test -f "${W:?}/trial/${F:?}" &&
+   [ "$(sudo grep -c '' "/var/lib/anvil-pay/$F")" = "${N:?}" ] &&
+   sudo -u anvil-pay sed -i '$d' "/var/lib/anvil-pay/$F" &&
+   sudo touch "$W/real-file-cut" &&
+   echo "cut"
+   ```
+
+8. Start it and look: `sudo systemctl start anvil-pay`, then `sudo journalctl -u anvil-pay -n 50`.
+   If it reports damage again, **do not cut a second line**. Get help.
+9. Keep the repair directory. It holds payers' signatures, like the journal.
+
+When the line cannot be cut, the last resort is the owner's decision: wait the 24 hours, then
+[move to a new key at once](#at-once), which keeps the old directory as it is. The token itself
+refuses to collect one signed payment twice, but the record starts over, and a customer who paid and
+is still waiting for a page may be refused it, or pay a second time for it.
+
+## Restoring a host from a backup
+
+Restore with the helper off (`sudo systemctl disable --now anvil-pay`), so that it does not start by
+itself on an old record.
+
+- **Never put an older state directory over a newer one.** The newer one knows payments the older
+  one does not.
+- **Never run two hosts on one key.** Turn the old host's helper off for good before the new one
+  starts.
+- **The record is lost, or you cannot tell that it is the latest:** use a new key and an empty state
+  directory ([At once](#at-once); on a fresh host, [Set up](#set-up)). Then check on the chain what
+  the old wallet sent last.
+
+## Before restarting or upgrading anvil
+
+anvil remembers pending payments in memory. **After a restart or an upgrade a customer whose payment
+is pending can pay a second time**, and gets no page for the first. Look for them first:
+
+```bash
+sudo journalctl -u anvil --since -90min | grep -E '"x402":"pending"|x402 payment pending'
+```
+
+With per-site `access_log` files, search those for `"x402":"pending"` too. A payment stays pending
+until its `validBefore` plus 600 seconds: about 11 minutes for a client that signs for 60 seconds,
+70 for one that signs for an hour. Wait until nothing that young is left, or note the payers and
+[refund](#refunds) whoever paid twice.
+
+## What it does not do
+
+- Real money: mainnet is refused.
+- It has not run under a real systemd, and has not yet made a payment on the public test network.
+- A verify refusal's reason is logged nowhere.
+- `status` cannot see a helper that stopped taking payments on a fault; the log can.
+- Restarting or upgrading anvil while a payment is pending
+  [can lead that customer to pay twice](#before-restarting-or-upgrading-anvil). So can a new key or
+  a lost record.

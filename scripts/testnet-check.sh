@@ -16,6 +16,7 @@
 # Exit: 0 passed, 1 failed, 2 a wallet needs test money.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+target=${CARGO_TARGET_DIR:-target}
 
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 dir=${ANVIL_TESTNET_DIR:-$(dirname "$common")/.superpowers/testnet}
@@ -46,7 +47,7 @@ for w in payer receiver; do
 done
 payer=$(cat "$dir/payer.address") receiver=$(cat "$dir/receiver.address")
 # new-key never writes over a file that is there.
-[ -e "$dir/gas.key" ] || target/debug/anvil-pay new-key "$dir/gas.key" >/dev/null
+[ -e "$dir/gas.key" ] || "$target"/debug/anvil-pay new-key "$dir/gas.key" >/dev/null
 
 # The helper's config, with limits that a wallet of 0.0002 test ETH can live with.
 cat > "$dir/anvil-pay.toml" <<T
@@ -64,7 +65,7 @@ max_fee_per_payment_eth = "0.000005"
 max_gas_per_day_eth = "0.00005"
 low_gas_eth = "$low_gas"
 T
-target/debug/anvil-pay validate "$dir/anvil-pay.toml" >/dev/null || fail "the helper's config is refused"
+"$target"/debug/anvil-pay validate "$dir/anvil-pay.toml" >/dev/null || fail "the helper's config is refused"
 
 # call <method> <params json>: the result, as JSON.
 call() {
@@ -80,7 +81,7 @@ balance() {
 have=$(balance) || fail "no balance from the first node"
 echo "payer $payer holds $have units of test USDC (10000 a payment)"
 # `status` asks both nodes; it exits 1 for an empty wallet, so the lines say what is so.
-status=$(target/debug/anvil-pay status "$dir/anvil-pay.toml") || true
+status=$("$target"/debug/anvil-pay status "$dir/anvil-pay.toml") || true
 wallet=$(sed -n 's/^wallet //p' <<< "$status")
 gas=$(sed -n 's/^gas balance: \([0-9.]*\) ETH.*/\1/p' <<< "$status")
 [ -n "$gas" ] || { echo "$status" >&2; fail "no gas balance from the two nodes"; }
@@ -149,8 +150,8 @@ default_site = "demo"
 match = { bot = true, method = ["GET", "HEAD"] }
 then = [{ x402 = {} }]
 T
-    target/debug/anvil validate "$dir/anvil.toml" >/dev/null || fail "the config is refused"
-    target/debug/anvil run "$dir/anvil.toml" > "$1" 2>&1 &
+    "$target"/debug/anvil validate "$dir/anvil.toml" >/dev/null || fail "the config is refused"
+    "$target"/debug/anvil run "$dir/anvil.toml" > "$1" 2>&1 &
     anvil=$!
     for _ in $(seq 50); do
         kill -0 "$anvil" 2>/dev/null || { cat "$1" >&2; fail "anvil stopped"; }
@@ -162,7 +163,7 @@ T
 
 # start_helper <log>: waits until anvil-pay takes payments.
 start_helper() {
-    target/debug/anvil-pay run "$dir/anvil-pay.toml" > "$1" 2>&1 &
+    "$target"/debug/anvil-pay run "$dir/anvil-pay.toml" > "$1" 2>&1 &
     helper=$!
     for _ in $(seq 300); do
         grep -qx 'anvil-pay: started' "$1" && return
@@ -308,7 +309,9 @@ credentials_file = \"$dir/cdp.key\""
     stop
     logged "$dir/cdp.log" paid 1
     logged "$dir/cdp.log" repeat 1
+    coinbase="the Coinbase facilitator passed"
 else
+    coinbase="the Coinbase facilitator did not run (no cdp.key)"
     echo "SKIPPED: the Coinbase facilitator, no $dir/cdp.key"
 fi
 
@@ -327,8 +330,9 @@ auth = "none"'
     logged "$dir/public.log" repeat 2
 }
 # Two payments, and the price still there for the last repeat.
-have=$(balance) || have=0
-if [ "$have" -lt 30000 ]; then
+if ! have=$(balance); then
+    extra="did not run (the first node did not answer)"
+elif [ "$have" -lt 30000 ]; then
     extra="did not run (the payer has $have units of test USDC, it takes 30000)"
 else
     # A subshell, so that its failure ends it alone. Not after `if` or before `||`: bash
@@ -340,4 +344,4 @@ else
     extra="ran and passed"
     [ "$rc" = 0 ] || extra="ran and FAILED, see above; it does not fail this check"
 fi
-echo "PASSED: $(git rev-parse --short HEAD)$([ -z "$(git status --porcelain)" ] || echo ' with uncommitted changes'), paid through anvil-pay; the x402.org extra $extra"
+echo "PASSED: $(git rev-parse --short HEAD)$([ -z "$(git status --porcelain)" ] || echo ' with uncommitted changes'), paid through anvil-pay; $coinbase; the x402.org extra $extra"
