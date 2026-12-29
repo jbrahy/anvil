@@ -6,6 +6,9 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// The published example key of web3.js, and its address.
@@ -125,4 +128,36 @@ fn errors_and_debug_hold_no_key() {
             assert!(!error.contains(part), "case {i} shows the file");
         }
     }
+}
+
+/// Regression caught: a bare file name, whose parent is the empty path, failing when the
+/// directory is synced.
+#[test]
+fn new_key_takes_a_bare_file_name() {
+    let dir = dir();
+    let made = Command::new(env!("CARGO_BIN_EXE_anvil-pay"))
+        .args(["new-key", "gas.key"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    assert!(GasKey::read(&dir.path().join("gas.key")).is_ok());
+}
+
+/// Regression caught: the start hanging on a FIFO, which waits for a writer when opened.
+#[test]
+fn a_fifo_is_refused_without_waiting() {
+    let dir = dir();
+    let path = dir.path().join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (sent, got) = mpsc::channel();
+    thread::spawn(move || sent.send(GasKey::read(&path).is_err()));
+    assert_eq!(got.recv_timeout(Duration::from_secs(5)), Ok(true));
 }

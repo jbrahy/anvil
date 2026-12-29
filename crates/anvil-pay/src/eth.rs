@@ -565,4 +565,36 @@ mod tests {
             assert_ne!(recover_payer(&a, &s, &usdc()), Some(payer), "{field}");
         }
     }
+
+    /// Regression caught: a number cut to 64 bits on its way into the call. The expected
+    /// bytes are viem 2.58.15's `encodeFunctionData` for these arguments.
+    #[test]
+    fn a_value_above_u64_reaches_the_call_whole() {
+        let a = Authorization {
+            from: Address([0x11; 20]),
+            to: Address([0x22; 20]),
+            value: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+            valid_after: 1,
+            valid_before: u64::MAX,
+            nonce: [0x33; 32],
+        };
+        let s = PayerSignature {
+            v: 28,
+            r: [0x44; 32],
+            s: [0x55; 32],
+        };
+        let expected = [
+            "e3ee160e",
+            "0000000000000000000000001111111111111111111111111111111111111111",
+            "0000000000000000000000002222222222222222222222222222222222222222",
+            "000000000000000000000000000000000123456789abcdeffedcba9876543210",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "000000000000000000000000000000000000000000000000ffffffffffffffff",
+            "3333333333333333333333333333333333333333333333333333333333333333",
+            "000000000000000000000000000000000000000000000000000000000000001c",
+            "4444444444444444444444444444444444444444444444444444444444444444",
+            "5555555555555555555555555555555555555555555555555555555555555555",
+        ];
+        assert!(transfer_call(&a, &s) == bytes(&expected.concat()));
+    }
 }

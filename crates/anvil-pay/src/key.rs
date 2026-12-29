@@ -4,7 +4,7 @@
 use crate::eth::{Address, Hash, Signed, Transaction, assemble, signing_hash, unhex};
 use k256::ecdsa::SigningKey;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -62,6 +62,9 @@ impl GasKey {
         file.write_all(text.as_slice())?;
         // The address is about to be funded: the key must survive a crash.
         file.sync_all()?;
+        // And its name with it.
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
         Ok(key.address)
     }
 
@@ -69,15 +72,7 @@ impl GasKey {
     /// file and never what is in it.
     pub fn read(path: &Path) -> Result<GasKey, String> {
         let fail = |why: &str| format!("gas key {}: {why}", path.display());
-        let mut file = File::open(path).map_err(|e| fail(&e.to_string()))?;
-        // Of the open file, so a link is judged by what it leads to.
-        let meta = file.metadata().map_err(|e| fail(&e.to_string()))?;
-        if !meta.is_file() {
-            return Err(fail("not a file"));
-        }
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(fail("group or others have access: chmod 600 it"));
-        }
+        let mut file = open_private(path).map_err(|why| fail(&why))?;
         let mut buffer = Zeroizing::new([0u8; MAX_FILE + 1]);
         let mut len = 0;
         while len < buffer.len() {
@@ -116,6 +111,27 @@ impl GasKey {
     }
 }
 
+/// Opens a file that holds a secret: a regular file that group and others have no access to.
+/// The error says why and names nothing.
+pub(crate) fn open_private(path: &Path) -> Result<File, String> {
+    const NOT_A_FILE: &str = "not a file";
+    // Asked first, because opening a FIFO waits for a writer and would hang the start.
+    if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err(NOT_A_FILE.to_owned());
+    }
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    // Of the open file, so a link is judged by what it leads to. This is the check that
+    // counts: the path may have changed since it was asked.
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(NOT_A_FILE.to_owned());
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err("group or others have access: chmod 600 it".to_owned());
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +161,53 @@ mod tests {
             parities[usize::from(parity)] = true;
         }
         assert_eq!(parities, [true, true]);
+    }
+
+    /// Signed by viem 2.58.15 with the same key, chain 84532, a tip of 1000000, a fee cap of
+    /// 2^64 + 7, 150000 gas, no value and the data `deadbeef`. The nonces were searched for
+    /// the cases: (nonce, raw, hash). Each has parity 0; the second has an `r` and the third
+    /// an `s` that starts with a zero byte.
+    const VIEM: [(u64, &str, &str); 3] = [
+        (
+            2,
+            "02f87683014a3402830f424089010000000000000007830249f094036cbd53842c5426634e7929541ec2318f3dcf7e8084deadbeefc080a048d9ae6acd5025fb8e92353a47dc2272ec598b192e96c16aae5db8e141f1cafea071ea50d6b199d1f3f52a0f5c1d287519239b2b4c727e90589321e177f05508fd",
+            "7e5215a8a3a3eedf62d2165189fab36516029c07456d08fce89edca313d7d9d7",
+        ),
+        (
+            28,
+            "02f87583014a341c830f424089010000000000000007830249f094036cbd53842c5426634e7929541ec2318f3dcf7e8084deadbeefc0809f71b649eb99882eb3c7cfb7d3d1169486997d0b1c720a8e8b2074ec25d39aa3a00516c43f2fd884bb648cc611b8de1a8e21cc4d5daad0d9179895ecdfa04de6ee",
+            "2e1efdf4b136ea9ea6ce412b2d385b8e09ce0852f2d3617108a9f831a840da4d",
+        ),
+        (
+            9,
+            "02f87583014a3409830f424089010000000000000007830249f094036cbd53842c5426634e7929541ec2318f3dcf7e8084deadbeefc080a0fb349aa94bbd11f86a24ba0871c52f9132c889b7c7e519c3593f4b2eb29528c79f01b1d59a92efb7e454690d338521a7bb6bd320741533d69cfa623635634b4f",
+            "adc91981b2873b6af6f15efa69d8e38a1a2748d6861072836438b62818b0ebce",
+        ),
+    ];
+
+    /// Regression caught: a parity of zero, or an `r` or `s` with a leading zero byte, encoded
+    /// as the bytes they are rather than as numbers, so the chain refuses the transaction.
+    #[test]
+    fn signed_transactions_match_viem() {
+        let key = GasKey::from_secret(&[0x46; 32]).unwrap();
+        for (number, raw, hash) in VIEM {
+            let mut to = [0; 20];
+            assert!(unhex(b"036CbD53842c5426634e7929541eC2318f3dCF7e", &mut to));
+            let signed = key.sign(&Transaction {
+                chain_id: 84532,
+                number,
+                tip: 1_000_000,
+                max_fee: (1 << 64) + 7,
+                gas: 150_000,
+                to: Address(to),
+                data: vec![0xde, 0xad, 0xbe, 0xef],
+            });
+            let mut expected = vec![0; raw.len() / 2];
+            assert!(unhex(raw.as_bytes(), &mut expected));
+            assert!(signed.raw == expected, "raw of nonce {number}");
+            let mut expected = [0; 32];
+            assert!(unhex(hash.as_bytes(), &mut expected));
+            assert!(signed.hash == expected, "hash of nonce {number}");
+        }
     }
 }
