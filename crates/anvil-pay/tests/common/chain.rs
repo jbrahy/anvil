@@ -493,6 +493,18 @@ struct Provider {
     asked: Vec<String>,
     /// And each call's parameters.
     params: Vec<Value>,
+    /// Token balances asked for and not yet answered, and the most there were at once.
+    balances_open: usize,
+    balances_most: usize,
+}
+
+/// A token balance call while it is open: given back also when the caller goes away.
+struct OpenBalance<'a>(&'a Mutex<Provider>);
+
+impl Drop for OpenBalance<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().balances_open -= 1;
+    }
 }
 
 #[derive(Default)]
@@ -590,6 +602,14 @@ low_gas_eth = "0.0002"
 
     pub fn fault(&self, provider: usize, change: impl FnOnce(&mut Faults)) {
         change(&mut self.shared.providers[provider].lock().unwrap().faults);
+    }
+
+    /// The most token balance calls the provider had open at one moment.
+    pub fn balances_at_once(&self, provider: usize) -> usize {
+        self.shared.providers[provider]
+            .lock()
+            .unwrap()
+            .balances_most
     }
 
     /// Every provider tells the truth again.
@@ -692,6 +712,15 @@ async fn answer(request: Request<Incoming>, shared: &Shared, i: usize) -> Respon
     let call: Value = serde_json::from_slice(&body).unwrap();
     let method = call["method"].as_str().unwrap().to_owned();
     let params = &call["params"];
+    let balance = params[0]["data"]
+        .as_str()
+        .is_some_and(|data| data.starts_with("0x70a08231"));
+    let _open = balance.then(|| {
+        let mut provider = shared.providers[i].lock().unwrap();
+        provider.balances_open += 1;
+        provider.balances_most = provider.balances_most.max(provider.balances_open);
+        OpenBalance(&shared.providers[i])
+    });
     // Outside the lock, so the others are not held up.
     let delay = {
         let provider = shared.providers[i].lock().unwrap();

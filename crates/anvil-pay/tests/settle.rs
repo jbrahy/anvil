@@ -440,9 +440,10 @@ async fn seventeen_pages_at_once_are_all_paid() {
         .state()
         .tokens
         .insert(shop.payer.address, 17 * PRICE);
-    // A real delay, so that 17 one after another would be far too slow, but half the 200 ms
-    // of the ruling it tests: the last one has to wait for a place, and at 200 ms signed
-    // with under a second to spare, too little on a loaded machine.
+    // A real delay, so that calls have time to overlap: half the 200 ms of the ruling it
+    // tests, since the last one has to wait for a place, and at 200 ms signed with under a
+    // second to spare, too little on a loaded machine. At this delay 17 reads one after
+    // another would still be in time, so their overlap is counted below.
     for provider in [0, 1] {
         shop.stand
             .fault(provider, |f| f.delay = Duration::from_millis(100));
@@ -459,6 +460,11 @@ async fn seventeen_pages_at_once_are_all_paid() {
         (shop.holds(SHOP), shop.mined(), shop.pool()),
         (17 * PRICE, 17, 0)
     );
+    // Each sale reads the payer's balance itself; read one at a time, this would be 1.
+    for provider in [0, 1] {
+        let most = shop.stand.balances_at_once(provider);
+        assert!(most >= 8, "{most} balance calls at once");
+    }
 }
 
 /// Regression caught: a job that waited for a place signing with the fees of before.
