@@ -2,7 +2,7 @@
 //! RPC URL's host and the path of an `rpc_file` that cannot be read: a value may be an API
 //! key, or a secret pasted into the wrong line.
 
-use crate::eth::Address;
+use crate::eth::{Address, Domain};
 use crate::key::open_private;
 use http::Uri;
 use http::uri::Scheme;
@@ -26,6 +26,7 @@ const MAX_SOCKET: usize = 100;
 const MAX_NAME: usize = 40;
 
 /// A provider's address. It often holds an API key, so only its host is ever shown.
+#[derive(Clone)]
 pub struct RpcUrl(Uri);
 
 impl RpcUrl {
@@ -104,6 +105,16 @@ pub struct Config {
 }
 
 impl Config {
+    /// The token's EIP-712 domain.
+    pub(crate) fn domain(&self) -> Domain {
+        Domain {
+            name: self.asset_name.clone(),
+            version: self.asset_version.clone(),
+            chain_id: self.chain_id,
+            token: self.asset,
+        }
+    }
+
     /// Reads the config and the `rpc_file` it names, and nothing else: not the key, not the
     /// state directory, not the network.
     pub fn load(path: &Path) -> Result<Config, Vec<String>> {
@@ -308,6 +319,11 @@ impl Keys {
         // anvil is let into the socket's whole directory.
         if socket.file_name().is_none() || socket.parent() == Some(Path::new("/")) {
             return self.problem("socket must name a file in a directory below /".to_owned());
+        }
+        // `Path` hides a trailing `/` or `/.`, and the system would read a directory.
+        let written = socket.as_os_str().as_encoded_bytes();
+        if written.ends_with(b"/") || written.ends_with(b"/.") {
+            return self.problem("socket must not end in \"/\" or \"/.\"".to_owned());
         }
         Some(socket)
     }

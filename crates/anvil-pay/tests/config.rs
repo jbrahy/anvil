@@ -537,6 +537,16 @@ fn a_socket_path_that_cannot_serve_is_refused() {
     }
 }
 
+/// Regression caught: a trailing `/` that `Path` hides, so that the directory checked is not
+/// the one the socket is made in.
+#[test]
+fn a_socket_written_as_a_directory_is_refused() {
+    for path in ["/run/a/pay.sock/", "/run/a/pay.sock/.", "/run/a/b//"] {
+        let text = with("socket", &format!("socket = \"{path}\""));
+        one_problem(&text, "socket must not end in \"/\" or \"/.\"");
+    }
+}
+
 /// Regression caught: a payment to, or in, the address nobody holds.
 #[test]
 fn the_zero_address_is_refused() {

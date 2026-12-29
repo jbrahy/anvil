@@ -264,6 +264,7 @@ dependencies = [
 name = "anvil-pay"
 version = "0.12.0"
 dependencies = [
+ "anvil-sandbox",
  "anvil-x402",
  "getrandom 0.4.3",
  "http",
@@ -271,6 +272,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "k256",
+ "nix",
  "rcgen",
  "rustls",
  "serde_json",
