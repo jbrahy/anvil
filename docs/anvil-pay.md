@@ -255,7 +255,7 @@ The line is `anvil-pay: cannot run: <why>`, or an `ERROR` above it.
 |---|---|---|
 | 78 | Config, `rpc_file` or key wrong; key or config inside `state_dir`; no such `client_user`; journal damaged, of another wallet or chain, or its directory open to others; the wallet is ahead of the journal | Stays stopped. Fix it, then `sudo systemctl start anvil-pay` |
 | 1 | No trust roots, journal in use or disk error, a journal file readable by others (`chmod 600` it), socket cannot be made, sandbox, a fault, providers naming another chain or token | Starts again every 10 s, at most 60 times an hour |
-| 226 (`NAMESPACE`, from systemd, no `anvil-pay:` line) | `/run/anvil-pay` or the state directory's path is missing | For the socket's directory: `sudo systemd-tmpfiles --create /etc/tmpfiles.d/anvil-pay.conf`, then start it |
+| 226 (`NAMESPACE`, from systemd, no `anvil-pay:` line) | `/run/anvil-pay` is missing | `sudo systemd-tmpfiles --create /etc/tmpfiles.d/anvil-pay.conf`, then start it |
 
 After 60 tries systemd gives up: fix the cause, then
 `sudo systemctl reset-failed anvil-pay && sudo systemctl start anvil-pay`.
@@ -300,12 +300,14 @@ known to others, go to [At once](#at-once).
    is expected here.) If a payment stays open, put your limits back, restart, let the helper free
    it, and do step 2 again.
 
-4. Stop the service, then set the old key and record aside. The block does nothing while the
-   helper runs, and never writes over an earlier backup:
+4. Stop the service:
 
    ```bash
    sudo systemctl stop anvil-pay
    ```
+
+5. Set the old key and record aside, make a new key and start, all in one block. It does nothing
+   while the helper runs, and never writes over an earlier backup:
 
    ```bash
    S=$(date +%F-%H%M%S)
@@ -314,20 +316,16 @@ known to others, go to [At once](#at-once).
    sudo test ! -e "/etc/anvil-pay/gas.key.$S" && sudo test ! -e "/var/lib/anvil-pay.$S" &&
    sudo mv -nT /etc/anvil-pay/gas.key "/etc/anvil-pay/gas.key.$S" &&
    sudo mv -nT /var/lib/anvil-pay "/var/lib/anvil-pay.$S" &&
-   echo "the old key and record now end in .$S"
+   echo "the old key and record now end in .$S" &&
+   sudo anvil-pay new-key /etc/anvil-pay/gas.key &&
+   sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key &&
+   sudo systemctl start anvil-pay
    ```
 
-   If it does not print `the old key and record now end in`, stop: the old key is still in place.
-   Do not start the helper.
+   It starts the helper only when the old key and record were set aside and a new key was made.
+   If it stopped half way, see [A move that stopped half way](#a-move-that-stopped-half-way).
 
-5. Make the new key. It refuses to write over one:
-
-   ```bash
-   sudo anvil-pay new-key /etc/anvil-pay/gas.key && sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key
-   ```
-
-6. Put your two limits back, fund the new address, and `sudo systemctl start anvil-pay` (systemd
-   makes the state directory again).
+6. Fund the new address it printed, put your two limits back, and `sudo systemctl restart anvil-pay`.
 
 With the record go today's gas count and the blocked payers. Test ETH left in the old wallet stays
 there unless you import the old key into a wallet.
@@ -342,7 +340,7 @@ there unless you import the old key into a wallet.
    sudo systemctl stop anvil-pay
    ```
 
-2. Set the old key and record aside:
+2. Set the old key and record aside, make a new key and start, all in one block:
 
    ```bash
    S=$(date +%F-%H%M%S)
@@ -351,27 +349,26 @@ there unless you import the old key into a wallet.
    sudo test ! -e "/etc/anvil-pay/gas.key.$S" && sudo test ! -e "/var/lib/anvil-pay.$S" &&
    sudo mv -nT /etc/anvil-pay/gas.key "/etc/anvil-pay/gas.key.$S" &&
    sudo mv -nT /var/lib/anvil-pay "/var/lib/anvil-pay.$S" &&
-   echo "the old key and record now end in .$S"
+   echo "the old key and record now end in .$S" &&
+   sudo anvil-pay new-key /etc/anvil-pay/gas.key &&
+   sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key &&
+   sudo systemctl start anvil-pay
    ```
 
-   If it does not print `the old key and record now end in`, stop: the old key is still in place.
-   Do not start the helper.
+   It starts the helper only when the old key and record were set aside and a new key was made.
+   If it stopped half way, see [A move that stopped half way](#a-move-that-stopped-half-way).
 
-3. Make the new key:
-
-   ```bash
-   sudo anvil-pay new-key /etc/anvil-pay/gas.key && sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key
-   ```
-
-4. Fund the new address and `sudo systemctl start anvil-pay`.
+3. Fund the new address it printed.
+4. Check that `status` shows that new address as `wallet`.
 5. Check on the chain every payment the old record leaves open or not yet final. This lists their
-   numbers. Put the date of the set-aside record after `D=`; nothing printed by a `D` that exists
-   means none:
+   numbers. Put the date of the set-aside record after `D=`. It ends with `listing ran`; if you see
+   no such line, it did not run:
 
    ```bash
    D=/var/lib/anvil-pay.DATE
    sudo test -d "${D:?}" &&
-   comm -23 <(sudo grep -rh '"e":"signed"' "$D" | grep -o '"number":[0-9]*' | sort -u) <(sudo grep -rh '"e":"final"' "$D" | grep -o '"number":[0-9]*' | sort -u)
+   open=$(comm -23 <(sudo grep -rh '"e":"signed"' "$D" | grep -o '"number":[0-9]*' | sort -u) <(sudo grep -rh '"e":"final"' "$D" | grep -o '"number":[0-9]*' | sort -u)) &&
+   echo "listing ran: ${open:-none open}"
    ```
 
    Then, for each number after `N=`, its payer, amount and transaction hashes:
@@ -383,6 +380,22 @@ there unless you import the old key into a wallet.
 
    A payment in a damaged line is not listed: check the newest transactions of the old wallet on the
    explorer too. Customers waiting for these pages may pay twice: [refund](#refunds) them.
+
+### A move that stopped half way
+
+The key was moved, and the record or the new key is missing. Put after `S=` what the name of the
+moved key ends in (`sudo ls /etc/anvil-pay`). This moves the record if it is still there, then
+makes the key and starts:
+
+```bash
+S=DATE
+! systemctl is-active --quiet anvil-pay &&
+sudo test -f "/etc/anvil-pay/gas.key.${S:?}" && sudo test ! -e /etc/anvil-pay/gas.key &&
+{ sudo test ! -d /var/lib/anvil-pay || { sudo test ! -e "/var/lib/anvil-pay.$S" && sudo mv -nT /var/lib/anvil-pay "/var/lib/anvil-pay.$S"; }; } &&
+sudo anvil-pay new-key /etc/anvil-pay/gas.key &&
+sudo chown anvil-pay:anvil-pay /etc/anvil-pay/gas.key &&
+sudo systemctl start anvil-pay
+```
 
 ## The key leaked
 
@@ -413,16 +426,18 @@ when the month turned, of all payers together. It has no `"e"`, so the search be
 finds each payment in the month it was signed.
 
 Find the numbers of one payer's payments: put their address after `A=`. Then what became of one of
-them: put its number after `N=`.
+them: put its number after `N=`. Both also search the records set aside by a key move; each answer
+names its file, since every record counts its numbers from the start (a directory with `repair` in
+its name is a copy).
 
 ```bash
 A=PAYER
-sudo grep -rh '"e":"signed"' /var/lib/anvil-pay | grep -i "\"from\":\"${A:?}\"" | grep -o '"number":[0-9]*'
+sudo grep -r '"e":"signed"' /var/lib/anvil-pay /var/lib/anvil-pay.* | grep -i "\"from\":\"${A:?}\"" | grep -o '^[^{]*\|"number":[0-9]*'
 ```
 
 ```bash
 N=NUMBER
-sudo grep -rhE "\"e\":\"(ended|final)\".*\"number\":${N:?}," /var/lib/anvil-pay
+sudo grep -rE "\"e\":\"(ended|final)\".*\"number\":${N:?}," /var/lib/anvil-pay /var/lib/anvil-pay.*
 ```
 
 ## Refunds
@@ -496,8 +511,8 @@ A half line left by a crash is dropped by itself and does not cause this.
    ```bash
    sudo test -f "${W:?}/trial/${F:?}" &&
    [ "$(sudo grep -c '' "/var/lib/anvil-pay/$F")" = "${N:?}" ] &&
-   sudo -u anvil-pay sed -i '$d' "/var/lib/anvil-pay/$F" &&
    sudo touch "$W/real-file-cut" &&
+   sudo -u anvil-pay sed -i '$d' "/var/lib/anvil-pay/$F" &&
    echo "cut"
    ```
 
@@ -518,6 +533,9 @@ itself on an old record. When it runs as it should, turn it on again for the nex
 
 - **Never put an older state directory over a newer one.** The newer one knows payments the older
   one does not.
+- **A restored image has already started the old helper:** `sudo systemctl disable --now anvil-pay`,
+  take the record as not the latest (below), and check the old wallet's newest transactions on the
+  chain.
 - **Never run two hosts on one key.** Turn the old host's helper off for good before the new one
   starts.
 - **The record is lost, or you cannot tell that it is the latest:** do not start the helper on the old
@@ -536,13 +554,16 @@ itself on an old record. When it runs as it should, turn it on again for the nex
 anvil remembers pending payments in memory. **After a restart or an upgrade a customer whose payment
 is pending can pay a second time**, and gets no page for the first. Look for them first:
 
+Set `M` to anvil's `max_authorization_seconds` in minutes, plus 11: that is as far back as a payment
+can still be pending (12 at the default of 60 seconds, 71 for an hour).
+
 ```bash
-sudo journalctl -u anvil --since -90min | grep -E '"x402":"pending"|x402 payment pending'
+M=MINUTES
+sudo journalctl -u anvil --since "-${M:?}min" | grep -E '"x402":"pending"|x402 payment pending'
 ```
 
 With per-site `access_log` files, search those for `"x402":"pending"` too. A payment stays pending
-until its `validBefore` plus 600 seconds: about 11 minutes for a client that signs for 60 seconds,
-70 for one that signs for an hour. Wait until nothing that young is left, or note the payers and
+until its `validBefore` plus 600 seconds. Wait until nothing that young is left, or note the payers and
 [refund](#refunds) whoever paid twice.
 
 ## What it does not do

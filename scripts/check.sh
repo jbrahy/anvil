@@ -23,6 +23,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 # The released payment helper must hold no test hooks; only a release build can show it.
 # A filter that matches no test passes, so the line with the one test is looked for.
-hooks=$(cargo test --release -p anvil-pay --test program -- --exact the_test_hooks_are_in_debug_builds_only | tee /dev/stderr)
+hooks=$(cargo test --release -p anvil-pay --test program -- --exact the_test_hooks_are_in_debug_builds_only | tee -a /dev/stderr)
 grep -q '^test result: ok. 1 passed' <<< "$hooks"
 ~/.cargo/bin/cargo-deny check
