@@ -23,7 +23,7 @@ pub use certnames::{CertPlan, Challenge, PlannedCert, cert_names};
 pub use compile::PaymentAuth;
 pub use compile::{
     CompiledList, CompiledX402, DEFAULT_UPSTREAM_MAX_CONNECTIONS, Data, HostMap, MAX_SKIP,
-    MAX_SKIP_PREFIX, X402Auth, check_replace_header, compile_data, duration_text,
+    MAX_SKIP_PREFIX, X402_SECONDS, X402Auth, check_replace_header, compile_data, duration_text,
     upstream_client_share,
 };
 pub use eval::{

@@ -194,7 +194,7 @@ pub struct CompiledX402 {
 /// The range of `[x402]` `max_timeout_seconds`: at least 10 seconds, so an authorization a
 /// client signs for that long still has more than the facilitator's 6 second floor left when
 /// it arrives, and at most a day, so none is meant to live longer (nor its replay entry).
-const X402_SECONDS: std::ops::RangeInclusive<u32> = 10..=86_400;
+pub const X402_SECONDS: std::ops::RangeInclusive<u32> = 10..=86_400;
 
 /// The range of `[x402]` `replay_capacity`. Each entry costs a few hundred bytes (see the
 /// replay record in docs/running.md), so the top is about a GiB.

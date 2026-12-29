@@ -19,6 +19,8 @@ Restart=on-failure
 RestartSec=10
 # 78: something a restart cannot cure (config, key, journal). Read the log.
 RestartPreventExitStatus=78
+# No core dump: a crash would write the gas key to disk.
+LimitCORE=0
 # The journal, /var/lib/anvil-pay.
 StateDirectory=anvil-pay
 StateDirectoryMode=0700

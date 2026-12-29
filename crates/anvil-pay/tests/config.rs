@@ -657,3 +657,17 @@ fn validate_checks_the_config_and_nothing_else() {
         "error: unknown key \"one\"\nerror: unknown key \"two\"\n"
     );
 }
+
+/// Regression caught: the unit letting a crash write the helper's memory, the key in it, to
+/// disk.
+#[test]
+fn the_shipped_unit_writes_no_core_dump() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/anvil-pay/anvil-pay.service"
+    );
+    let unit = fs::read_to_string(path).unwrap();
+    let service = unit.split("[Service]").nth(1).unwrap();
+    let service = service.split("\n[").next().unwrap();
+    assert!(service.lines().any(|line| line == "LimitCORE=0"));
+}
