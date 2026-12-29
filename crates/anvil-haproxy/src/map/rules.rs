@@ -289,10 +289,12 @@ pub(crate) const SET_SRC_FIRST: &str = "rules before this one see the proxy's ad
      HAProxy; anvil's docs recommend set_real_ip first";
 
 /// How anvil's `set_real_ip` reads the header otherwise than HAProxy's `hdr()`.
-const REAL_IP_VALUE: &str = "anvil uses the header only when it is sent once and holds one \
-     address: where it is repeated or holds a comma-separated list HAProxy takes the last \
-     value, and HAProxy also reads an IPv4 address written with leading zeros or followed by \
-     other characters (\"192.0.2.1:443\"); in each case anvil keeps the proxy's address. \
+const REAL_IP_VALUE: &str = "both read every value of a repeated header or comma-separated \
+     list from the right, but where HAProxy takes the last value, anvil skips the values that \
+     are addresses in the trusted list (the proxies of the condition) and takes the first one \
+     that is not, or the leftmost when all are; HAProxy also reads an IPv4 address written \
+     with leading zeros or followed by other characters (\"192.0.2.1:443\"), which anvil \
+     does not take: it stops there, keeping the last proxy named or else the peer's address. \
      HAProxy 2.4 and earlier change the connection's address, which then holds for the later \
      requests and HTTP/2 streams on that connection; since 2.5, as in anvil, it holds for one \
      request";
@@ -301,8 +303,8 @@ const REAL_IP_VALUE: &str = "anvil uses the header only when it is sent once and
 pub(crate) fn after_real_ip(line: usize) -> String {
     format!(
         "the address is the one the set-src on line {line} leaves: see that line for the \
-         header values anvil reads otherwise (comma lists, repeated headers) and for HAProxy \
-         before 2.5, which keeps it for the whole connection"
+         header values anvil reads otherwise (addresses of the trusted list are skipped) and \
+         for HAProxy before 2.5, which keeps it for the whole connection"
     )
 }
 

@@ -268,6 +268,7 @@ struct StreamLog {
     peer: IpAddr,
     start: std::time::Instant,
     client_ip: IpAddr,
+    real_ip_unusable: bool,
     method: Option<String>,
     host: Option<String>,
     path: Option<String>,
@@ -313,6 +314,7 @@ impl StreamLog {
             peer: ctx.peer,
             start: std::time::Instant::now(),
             client_ip: ctx.peer,
+            real_ip_unusable: false,
             method: None,
             host: None,
             path: None,
@@ -370,6 +372,7 @@ impl Drop for StreamLog {
         let mut entry = Entry::new(&self.listener, self.peer);
         entry.proto = "h2";
         entry.client_ip = self.client_ip;
+        entry.real_ip_unusable = self.real_ip_unusable;
         entry.method = self.method.as_deref();
         entry.host = self.host.as_deref();
         entry.path = self.path.as_deref();
@@ -465,6 +468,7 @@ async fn stream(ctx: Arc<Ctx>, req: Request<Incoming>) -> Result<Response<RespBo
     log.site.clone_from(&decision.site);
     log.skip = decision.skip_log;
     log.client_ip = decision.client_ip;
+    log.real_ip_unusable = decision.real_ip_unusable;
     if decision.ambiguous_path {
         log.term = Term::AmbiguousPath;
     }

@@ -530,7 +530,7 @@ struct Signals {
     conns: Arc<ConnGroup>,
 }
 
-/// Live connection count per peer IP.
+/// Live connection count per peer address, keyed by `client_share`.
 type IpCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
 #[derive(Clone)]
@@ -542,7 +542,7 @@ struct Gate {
     capacity: Arc<arc_swap::ArcSwap<Capacity>>,
 }
 
-/// Holds one slot of a peer IP's connection count until dropped.
+/// Holds one slot of a peer address's connection count until dropped.
 struct IpSlot {
     ip: IpAddr,
     counts: IpCounts,
@@ -562,11 +562,13 @@ impl Drop for IpSlot {
 
 impl Gate {
     /// `Err(())` when the peer is at its limit; `Ok(None)` when `exempt` (a trusted proxy)
-    /// is not counted.
+    /// is not counted. The limit is kept for what an upstream's per-client share is kept
+    /// for: an IPv6 /64, and an IPv4-mapped address as IPv4.
     fn ip_slot(&self, ip: IpAddr, exempt: bool) -> Result<Option<IpSlot>, ()> {
         if exempt {
             return Ok(None);
         }
+        let ip = anvil_proxy::client_share(ip);
         let (max, counts) = &self.per_ip;
         let mut map = counts.lock().unwrap_or_else(|p| p.into_inner());
         let n = map.entry(ip).or_insert(0);
@@ -647,6 +649,8 @@ async fn accept_loop(
         // run inside it.
         let held = Held::new();
         // Over the per-IP limit: close without a response.
+        // By the whole address, not the /64 the limit is kept for; the list match reads
+        // an IPv4-mapped address as IPv4.
         let exempt = shared.runtime.load().policy.is_trusted_peer(peer.ip());
         let Ok(slot) = gate.ip_slot(peer.ip(), exempt) else {
             continue;
@@ -2066,6 +2070,47 @@ impl StopSignals {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    /// A gate that lets one address hold two connections.
+    fn two_per_address() -> Gate {
+        Gate {
+            permits: None,
+            per_ip: (2, IpCounts::default()),
+            capacity: Arc::new(arc_swap::ArcSwap::from_pointee(Capacity::unchecked())),
+        }
+    }
+
+    fn slot(gate: &Gate, ip: &str) -> Result<Option<IpSlot>, ()> {
+        gate.ip_slot(ip.parse().unwrap(), false)
+    }
+
+    /// Regression caught: each IPv6 address has a cap of its own, so a host with a /64
+    /// is not capped at all, or a closed connection does not give its slot back.
+    #[test]
+    fn an_ipv6_64_holds_one_connection_cap() {
+        let gate = two_per_address();
+        let first = slot(&gate, "2001:db8:0:1::1").unwrap();
+        let _second = slot(&gate, "2001:db8:0:1:ffff:ffff:ffff:ffff").unwrap();
+        assert!(slot(&gate, "2001:db8:0:1::3").is_err());
+        assert!(slot(&gate, "2001:db8:0:2::1").is_ok());
+        drop(first);
+        let _third = slot(&gate, "2001:db8:0:1::3").unwrap();
+        assert!(slot(&gate, "2001:db8:0:1::4").is_err());
+    }
+
+    /// Regression caught: an IPv4 client seen as `::ffff:a.b.c.d` is counted apart from
+    /// its plain form, or all of IPv4 written that way is one client.
+    #[test]
+    fn a_mapped_ipv4_address_shares_the_cap_of_the_plain_one() {
+        let gate = two_per_address();
+        let mapped = slot(&gate, "::ffff:192.0.2.1").unwrap();
+        let plain = slot(&gate, "192.0.2.1").unwrap();
+        assert!(slot(&gate, "::ffff:192.0.2.1").is_err());
+        assert!(slot(&gate, "192.0.2.1").is_err());
+        assert!(slot(&gate, "::ffff:192.0.2.2").is_ok());
+        drop((mapped, plain));
+        assert!(gate.per_ip.1.lock().unwrap().is_empty());
+    }
 
     /// `block_on_then_stop` on a thread of its own, over a runtime like `anvil run`'s:
     /// what it returned and how long it took, or None when it has not returned within

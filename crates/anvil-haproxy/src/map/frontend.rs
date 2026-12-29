@@ -146,7 +146,31 @@ impl<'a> Mapper<'a> {
                 continue;
             }
             match bind(line.args()) {
-                Ok((addresses, tls, certificates)) => {
+                Ok((addresses, tls, certificates, crt_lists)) => {
+                    // As an option of the `bind` line itself: one anvil cannot do keeps
+                    // the address closed.
+                    let mut closed = false;
+                    for written in crt_lists {
+                        let list = self.files.crt_list(written);
+                        for why in &list.problems {
+                            let why = format!("{why}; the address is not opened");
+                            self.report.refuse_security(line, &why);
+                            closed = true;
+                        }
+                        if let Some(at) = list.filtered {
+                            let how = format!(
+                                "crt-list {written} line {at} has SNI filters: anvil picks \
+                                 a certificate by the names it holds, not by the list, so a \
+                                 name the list adds or leaves out (!name) may get another \
+                                 certificate, or be served where HAProxy refuses it (and \
+                                 the reverse)"
+                            );
+                            self.report.approximate(line, true, &how);
+                        }
+                    }
+                    if closed {
+                        continue;
+                    }
                     if tls && !line.args().iter().any(|a| a == "alpn") {
                         self.report.note(
                             line.d.line,
@@ -735,8 +759,9 @@ enum Resolved {
 }
 
 /// The addresses of a `bind` line, whether they serve TLS, and whether certificates are
-/// named. Any option anvil does not reproduce refuses the line.
-fn bind(args: &[String]) -> Result<(Vec<SocketAddr>, bool, bool), &'static str> {
+/// named, with the `crt-list` files to read. Any option anvil does not reproduce refuses
+/// the line.
+fn bind(args: &[String]) -> Result<Bind<'_>, &'static str> {
     let (first, options) = args.split_first().ok_or("bind has no address")?;
     let mut addresses = Vec::new();
     for a in first.split(',') {
@@ -759,11 +784,17 @@ fn bind(args: &[String]) -> Result<(Vec<SocketAddr>, bool, bool), &'static str> 
         addresses.push(SocketAddr::new(ip, port));
     }
     let (mut tls, mut certificates) = (false, false);
+    let mut crt_lists = Vec::new();
     let mut options = options.iter().map(String::as_str);
     while let Some(option) = options.next() {
         match option {
             "ssl" => tls = true,
-            "crt" | "crt-list" if options.next().is_some() => certificates = true,
+            "crt" if options.next().is_some() => certificates = true,
+            "crt-list" => {
+                let written = options.next();
+                crt_lists.push(written.ok_or("crt-list names no file")?);
+                certificates = true;
+            }
             // anvil offers exactly these, and TLS 1.2 and 1.3.
             "alpn" if options.next() == Some("h2,http/1.1") => {}
             "ssl-min-ver" if options.next() == Some("TLSv1.2") => {}
@@ -773,5 +804,9 @@ fn bind(args: &[String]) -> Result<(Vec<SocketAddr>, bool, bool), &'static str> 
     if certificates && !tls {
         return Err("certificates without ssl");
     }
-    Ok((addresses, tls, certificates))
+    Ok((addresses, tls, certificates, crt_lists))
 }
+
+/// The addresses of a `bind` line, whether it serves TLS, whether it names certificates,
+/// and its `crt-list` files.
+type Bind<'a> = (Vec<SocketAddr>, bool, bool, Vec<&'a str>);

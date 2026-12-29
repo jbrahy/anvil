@@ -530,6 +530,7 @@ pub(crate) fn log_entry<'a>(
     let mut entry = Entry::new(listener, peer);
     entry.proto = proto;
     entry.client_ip = decision.client_ip;
+    entry.real_ip_unusable = decision.real_ip_unusable;
     entry.method = Some(facts.method.as_str());
     entry.host = Some(facts.host.as_str());
     entry.path = Some(facts.path.raw());
@@ -1342,6 +1343,7 @@ mod tests {
             limited: None,
             ambiguous_path: false,
             real_ip_header: false,
+            real_ip_unusable: false,
             site: None,
             skip_log: false,
         };
@@ -1379,6 +1381,7 @@ mod tests {
             limited: None,
             ambiguous_path: false,
             real_ip_header: false,
+            real_ip_unusable: false,
             site: Some("s".into()),
             skip_log: false,
         }
@@ -1598,6 +1601,7 @@ mod tests {
             limited: None,
             ambiguous_path: false,
             real_ip_header: false,
+            real_ip_unusable: false,
             site: None,
             skip_log: false,
         };
@@ -1637,6 +1641,7 @@ mod tests {
             limited: None,
             ambiguous_path: false,
             real_ip_header: false,
+            real_ip_unusable: false,
             site: None,
             skip_log: false,
             response_ops: vec![
