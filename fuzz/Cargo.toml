@@ -100,3 +100,10 @@ path = "fuzz_targets/rpc_answer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pay_journal"
+path = "fuzz_targets/pay_journal.rs"
+test = false
+doc = false
+bench = false

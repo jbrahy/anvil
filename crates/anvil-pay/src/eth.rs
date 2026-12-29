@@ -113,6 +113,7 @@ impl Domain {
 }
 
 /// An EIP-3009 `TransferWithAuthorization` message.
+#[derive(Clone)]
 pub struct Authorization {
     pub from: Address,
     pub to: Address,

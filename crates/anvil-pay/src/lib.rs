@@ -1,10 +1,11 @@
 //! `anvil-pay` verifies and collects x402 EIP-3009 payments on Base Sepolia for the sites
 //! anvil hosts. So far: the config, the encodings, the signatures, the gas key that pays
-//! for sending and the providers that must agree.
+//! for sending, the providers that must agree and the journal of what was signed.
 
 pub mod chain;
 pub mod config;
 pub mod eth;
+pub mod journal;
 pub mod key;
 pub mod rpc;
 
