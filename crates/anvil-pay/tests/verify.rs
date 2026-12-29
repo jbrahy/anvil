@@ -330,7 +330,8 @@ async fn the_payment_itself_is_simulated_from_the_gas_wallet() {
     let sent = &shop.stand.params(0)[0][0];
     assert_eq!(sent["from"], json!(WALLET.to_string()));
     assert_eq!(sent["to"], json!(domain().token.to_string()));
-    assert_eq!(sent["data"], json!(hex(&call)));
+    // Not assert_eq: the call holds the payer's signature.
+    assert!(sent["data"] == json!(hex(&call)), "call data");
     assert_eq!(sent["gas"], json!("0x249f0"));
 }
 
@@ -415,6 +416,39 @@ async fn no_agreement_refuses() {
     let unavailable = refused(reason::CHAIN_UNAVAILABLE, Some(shop.payer.address));
     assert_eq!(answer, unavailable);
     assert_eq!(shop.stand.calls(), 2);
+}
+
+/// Regression caught: a provider's own trouble read as the payment being one that fails.
+#[tokio::test]
+async fn an_error_that_is_no_revert_is_not_the_payments_fault() {
+    let shop = shop().await;
+    let engine = shop.engine(State::default());
+    shop.stand.fault(1, |f| {
+        let trouble = Say::Error(-32000, "rate limited".to_owned());
+        f.says.insert("eth_call".to_owned(), trouble);
+    });
+    let answer = engine.verify(&shop.good(), &shop.required).await;
+    let unavailable = refused(reason::CHAIN_UNAVAILABLE, Some(shop.payer.address));
+    assert_eq!(answer, unavailable);
+    assert_eq!(shop.stand.calls(), 2);
+}
+
+/// Regression caught: a payment that cannot be collected yet, or no longer by the time it is
+/// sent, passing verify.
+#[tokio::test]
+async fn a_payment_not_yet_valid_or_nearly_expired_is_invalid() {
+    let shop = shop().await;
+    let engine = shop.engine(State::default());
+    let mut early = shop.auth.clone();
+    early.valid_after = now() + 600;
+    let mut late = shop.auth.clone();
+    late.valid_before = now() + 5;
+    for (name, auth) in [("not yet valid", early), ("under 6 s left", late)] {
+        let paid = signed(&shop.required, &shop.payer, &auth);
+        let answer = engine.verify(&paid, &shop.required).await;
+        assert_eq!(answer, refused(reason::INVALID_PAYMENT, None), "{name}");
+    }
+    assert_eq!(shop.stand.calls(), 0);
 }
 
 /// Regression caught: a provider that hangs holding the answer past anvil's two seconds.
