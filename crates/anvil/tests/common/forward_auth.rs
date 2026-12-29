@@ -139,17 +139,6 @@ pub fn names(seen: &Recorded) -> Vec<String> {
         .collect()
 }
 
-/// Waits until `done`, at most `WAIT`.
-pub async fn until(what: &str, done: impl Fn() -> bool) {
-    tokio::time::timeout(WAIT, async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what}: not within {WAIT:?}"));
-}
-
 /// Like `start`, with the built-in handlers known to the policy (a `handler` rule for a
 /// `[handlers.static_files.<name>]` loads), and, with `http01`, the listener answering
 /// that store's pending HTTP-01 tokens on its own port.

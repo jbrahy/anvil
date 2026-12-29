@@ -8,7 +8,7 @@ use anvil::{AccessLog, HandlerSetup, ListenerSpec, ReloadHandle, serve};
 use anvil_handlers::{Builder, Handler, HandlerFuture, HandlerRequest, Response};
 use anvil_policy::Policy;
 use bytes::Bytes;
-use common::x402::{self as pay, PROTOS, Proto};
+use common::x402::{self as pay, PROTOS, Proto, until};
 use common::*;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
@@ -395,16 +395,6 @@ async fn h2_send(sr: H2Send, method: &str, path: &str, headers: &[(&str, &str)])
         headers: parts.headers,
         body: String::from_utf8(data).unwrap(),
     }
-}
-
-async fn until(what: &str, done: impl Fn() -> bool) {
-    tokio::time::timeout(WAIT, async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what}: not within {WAIT:?}"));
 }
 
 fn get(path: &str) -> String {
@@ -871,7 +861,8 @@ async fn a_paid_handler_route_is_gated_and_settled_like_a_local_answer() {
         fake.script(vec![pay::valid()], vec![pay::settle_refused("nope")]);
         let signature = pay::signature(&required);
         let paid = [bot, ("payment-signature", signature.as_str())];
-        let r = t.send(proto, "GET", "/h/ok", &paid).await;
+        // Another query, so another purchase: `/h/ok` is paid for.
+        let r = t.send(proto, "GET", "/h/ok?again", &paid).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert!(!r.body.contains("echo"), "{r:?}");
         let line = t.line(5).await;

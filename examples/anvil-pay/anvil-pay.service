@@ -1,0 +1,47 @@
+# anvil-pay, the payment helper beside anvil. Install as /etc/systemd/system/anvil-pay.service,
+# and anvil-pay.tmpfiles.conf as /etc/tmpfiles.d/anvil-pay.conf; see docs/anvil-pay.md.
+
+[Unit]
+Description=anvil-pay, x402 payments for anvil
+Wants=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service
+# A fault that lasts stops after 60 starts in an hour (10 minutes or more of retries, long
+# enough for a provider's node to catch up). Then: systemctl reset-failed anvil-pay
+StartLimitIntervalSec=1h
+StartLimitBurst=60
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/anvil-pay run /etc/anvil-pay/anvil-pay.toml
+# Its own user and group. Not anvil's group: the socket gets that from its directory.
+User=anvil-pay
+Restart=on-failure
+RestartSec=10
+# 78: something a restart cannot cure (config, key, journal). Read the log.
+RestartPreventExitStatus=78
+# No core file: a crash would write the gas key to disk. A core_pattern handler that ignores
+# this limit (systemd-coredump respects it) can still save one.
+LimitCORE=0
+# The journal, /var/lib/anvil-pay.
+StateDirectory=anvil-pay
+StateDirectoryMode=0700
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+# The second is where the socket is made. tmpfiles makes it, not RuntimeDirectory=: systemd
+# would remove that at a restart, and anvil's sandbox would not reach the new one.
+ReadWritePaths=/var/lib/anvil-pay /run/anvil-pay
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# No PrivateUsers=: the helper checks its caller's user id.
+
+[Install]
+WantedBy=multi-user.target

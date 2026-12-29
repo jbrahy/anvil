@@ -195,7 +195,7 @@ async fn no_body_without_settled_payment() {
             "{receipt}"
         );
         let line = t.line(8).await;
-        assert_eq!(line["x402"], "settle_failed", "{proto:?}: {line}");
+        assert_eq!(line["x402"], "pending", "{proto:?}: {line}");
         assert_eq!(line["status"], 402);
     }
 }
@@ -236,7 +236,8 @@ async fn replayed_payment_refused_after_settle() {
             &format!("0x{}", "AB".repeat(32)),
         );
         for (n, replay) in [&sig, &recased].into_iter().enumerate() {
-            let r = t.paid_get("/a", replay).await;
+            // Without its ticket: a copy of the payment, as read from the chain.
+            let r = t.paid_get("/a", &without_ticket(replay)).await;
             assert_eq!(r.status, 402, "{proto:?}: {r:?}");
             assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
             assert_eq!(
@@ -245,9 +246,10 @@ async fn replayed_payment_refused_after_settle() {
                 "{proto:?}"
             );
             assert!(r.header("payment-response").is_none(), "{proto:?}");
-            let line = t.line(3 + n).await;
-            assert_eq!(line["x402"], "replayed", "{proto:?}: {line}");
-            assert_eq!(line["status"], 402, "{proto:?}: {line}");
+            let replayed = [("x402", json!("replayed"))];
+            for line in t.found(3 + n, 1 + n, &replayed).await {
+                assert_eq!(line["status"], 402, "{proto:?}: {line}");
+            }
         }
         assert_eq!(t.fake.verifies(), 1, "{proto:?}");
         assert_eq!(t.fake.settles(), 1, "{proto:?}");
@@ -307,8 +309,7 @@ async fn payload_must_be_exactly_eip3009() {
                 *error,
                 "{proto:?} {what}"
             );
-            let line = t.line(2 + n).await;
-            assert_eq!(line["x402"], "invalid", "{proto:?} {what}: {line}");
+            t.found(2 + n, 1 + n, &[("x402", json!("invalid"))]).await;
         }
         assert!(t.fake.calls.lock().unwrap().is_empty(), "{proto:?}");
         assert!(t.up.seen().is_empty(), "{proto:?}");
@@ -445,16 +446,18 @@ async fn replay_entry_released_only_when_nothing_charged() {
         assert_eq!(t.fake.settles(), 2, "{proto:?}");
 
         // Settle outcome unknown: the authorization may be spent, so it stays refused.
-        let sig = signature(&t.challenge("/a").await);
+        // Another path: `/a` is paid for.
+        let sig = signature(&t.challenge("/c").await);
         t.fake.script(vec![valid()], vec![Answer::Drop]);
-        let r = t.paid_get("/a", &sig).await;
+        let r = t.paid_get("/c", &sig).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(
             r.decoded("payment-response")["errorReason"],
             "settle_outcome_unknown"
         );
         t.fake.script(vec![valid()], vec![settled()]);
-        let r = t.paid_get("/a", &sig).await;
+        // Without its ticket, as a copy of the payment is.
+        let r = t.paid_get("/c", &without_ticket(&sig)).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(
             r.decoded("payment-required")["error"],
@@ -464,6 +467,13 @@ async fn replay_entry_released_only_when_nothing_charged() {
         assert_eq!(t.fake.verifies(), 7, "{proto:?}");
         assert_eq!(t.fake.settles(), 3, "{proto:?}");
     }
+}
+
+/// `sig` as signed by payer number `n`.
+fn of_payer(sig: &str, n: usize) -> String {
+    edited(sig, &|p| {
+        p["payload"]["authorization"]["from"] = json!(format!("0x{:040x}", 0x100 + n));
+    })
 }
 
 /// Regression (B10, round 1): the replay record growing past `replay_capacity`, skipping the
@@ -490,8 +500,11 @@ async fn replay_full_refuses_new_payments() {
         for batch in 0..(CAPACITY - 1).div_ceil(32) {
             let n = 32.min(CAPACITY - 1 - batch * 32);
             let tasks: Vec<_> = (0..n)
-                .map(|_| {
-                    let (t, sig) = (t.clone(), signature(&required));
+                .map(|n_th| {
+                    // A payer each: one payer's page is charged once, and only so many
+                    // of its payments may be settling at once.
+                    let sig = of_payer(&signature(&required), batch * 32 + n_th);
+                    let t = t.clone();
                     tokio::spawn(async move { t.paid_get("/a", &sig).await.status })
                 })
                 .collect();
@@ -508,7 +521,7 @@ async fn replay_full_refuses_new_payments() {
             "too many payments in progress",
             "{proto:?}"
         );
-        let r = t.paid_get("/a", &first).await;
+        let r = t.paid_get("/a", &without_ticket(&first)).await;
         assert_eq!(
             r.decoded("payment-required")["error"],
             REPLAYED,
@@ -543,7 +556,7 @@ async fn settle_failure_naming_a_transaction_keeps_entry() {
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert!(!r.text().contains(UPSTREAM_BODY), "{proto:?}");
         t.fake.script(vec![valid()], vec![settled()]);
-        let r = t.paid_get("/a", &sig).await;
+        let r = t.paid_get("/a", &without_ticket(&sig)).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(
             r.decoded("payment-required")["error"],
@@ -552,22 +565,14 @@ async fn settle_failure_naming_a_transaction_keeps_entry() {
         );
         assert_eq!((t.fake.verifies(), t.fake.settles()), (1, 1), "{proto:?}");
 
+        // Another path: the payment for `/a` is unresolved.
         let sig = signature(&required);
         t.fake
             .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
-        assert_eq!(t.paid_get("/a", &sig).await.status, 402, "{proto:?}");
+        assert_eq!(t.paid_get("/b", &sig).await.status, 402, "{proto:?}");
         t.fake.script(vec![valid()], vec![settled()]);
-        assert_eq!(t.paid_get("/a", &sig).await.status, 200, "{proto:?}");
+        assert_eq!(t.paid_get("/b", &sig).await.status, 200, "{proto:?}");
         assert_eq!((t.fake.verifies(), t.fake.settles()), (3, 3), "{proto:?}");
-    }
-}
-
-/// Polls `done` until it holds, failing after `WAIT`.
-async fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while !done() {
-        assert!(tokio::time::Instant::now() < deadline, "never: {what}");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -592,8 +597,10 @@ async fn settle_busy_releases_entry() {
         let required = t.challenge("/held-0").await;
         let mut held = Vec::new();
         for batch in 0..holders / 32 {
-            for _ in 0..32 {
-                let (t, sig) = (t.clone(), signature(&required));
+            for n in 0..32 {
+                // A payer each: one payer's page is settled once.
+                let sig = of_payer(&signature(&required), batch * 32 + n);
+                let t = t.clone();
                 held.push(tokio::spawn(async move {
                     t.paid_get("/held-0", &sig).await.status
                 }));
@@ -678,8 +685,7 @@ async fn cancelled_during_verify_releases_entry() {
     until("verify called", || t.fake.verifies() == 1).await;
     stream.send_reset(h2::Reason::CANCEL);
     drop(resp);
-    let line = t.line(2).await;
-    assert!(line["status"].is_null(), "{line}");
+    let line = t.one(2, &[("status", Value::Null)]).await;
     assert_eq!(line["term"], "client_abort", "{line}");
     t.fake.script(vec![valid()], vec![settled()]);
     let r = t.paid_get("/a", &sig).await;
@@ -702,11 +708,10 @@ async fn cancelled_during_settle_keeps_entry() {
     until("settle called", || t.fake.settles() == 1).await;
     stream.send_reset(h2::Reason::CANCEL);
     drop(resp);
-    let line = t.line(2).await;
-    assert!(line["status"].is_null(), "{line}");
+    let line = t.one(2, &[("status", Value::Null)]).await;
     assert_eq!(line["term"], "client_abort", "{line}");
     t.fake.script(vec![valid()], vec![settled()]);
-    let r = t.paid_get("/a", &sig).await;
+    let r = t.paid_get("/a", &without_ticket(&sig)).await;
     assert_eq!(r.status, 402, "{r:?}");
     assert!(!r.text().contains(UPSTREAM_BODY));
     assert_eq!(r.decoded("payment-required")["error"], REPLAYED);
@@ -726,7 +731,7 @@ async fn replay_record_survives_reload() {
         let text = std::fs::read_to_string(&t.anvil.config_path).unwrap();
         std::fs::write(&t.anvil.config_path, text.replace(&t.fake.url, &second.url)).unwrap();
         t.anvil.reload.reload().await.unwrap();
-        let r = t.paid_get("/a", &sig).await;
+        let r = t.paid_get("/a", &without_ticket(&sig)).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(
             r.decoded("payment-required")["error"],
@@ -734,7 +739,8 @@ async fn replay_record_survives_reload() {
             "{proto:?}"
         );
         assert!(second.calls.lock().unwrap().is_empty(), "{proto:?}");
-        assert_eq!(t.pay("/a").await.status, 200, "{proto:?}");
+        // Another path: paying for `/a` again would not reach a facilitator.
+        assert_eq!(t.pay("/b").await.status, 200, "{proto:?}");
     }
 }
 
@@ -814,16 +820,17 @@ async fn log_fields_x402_and_payer() {
         t.paid_get("/a", &sig).await;
         check(4, json!("paid"), json!(PAYER)).await;
         assert_eq!(t.line(4).await["upstream"], "app");
-        let required = t.challenge("/a").await;
+        // Another path: `/a` is paid for.
+        let required = t.challenge("/b").await;
         check(5, json!("challenged"), Value::Null).await;
         t.fake.script(vec![Answer::Drop], vec![settled()]);
-        t.paid_get("/a", &signature(&required)).await;
+        t.paid_get("/b", &signature(&required)).await;
         check(6, json!("facilitator_error"), Value::Null).await;
         t.fake
             .script(vec![valid()], vec![settle_refused("insufficient_funds")]);
-        t.paid_get("/a", &signature(&required)).await;
+        t.paid_get("/b", &signature(&required)).await;
         check(7, json!("settle_failed"), json!(PAYER)).await;
-        t.paid_get("/a", &sig).await;
+        t.paid_get("/a", &without_ticket(&sig)).await;
         check(8, json!("replayed"), Value::Null).await;
         let sig = signature(&t.challenge("/broken").await);
         // Logged before the next request, which line 10 must be (a line is written after
@@ -851,7 +858,8 @@ async fn reload_rebuilds_facilitator() {
         let moved = text.replace(&t.fake.url, &second.url);
         std::fs::write(&t.anvil.config_path, &moved).unwrap();
         t.anvil.reload.reload().await.unwrap();
-        assert_eq!(t.pay("/a").await.status, 200, "{proto:?}");
+        // Another path each time: a page paid for is not settled again.
+        assert_eq!(t.pay("/b").await.status, 200, "{proto:?}");
         assert_eq!(
             second.verifies(),
             1,
@@ -888,7 +896,7 @@ async fn reload_rebuilds_facilitator() {
             errors.iter().all(|e| !e.contains(secret)),
             "secret in {errors:?}"
         );
-        assert_eq!(t.pay("/a").await.status, 200, "{proto:?}");
+        assert_eq!(t.pay("/c").await.status, 200, "{proto:?}");
         assert_eq!(
             second.verifies(),
             2,
@@ -941,6 +949,8 @@ async fn paid_route_refuses_other_methods() {
         let required = t.challenge("/any/x").await;
         assert_eq!(required["accepts"][0]["amount"], "250000");
         let sig = signature(&required);
+        // Logged before the next request: each line below is then read by position.
+        t.line(1).await;
         let mut lines = 1;
         for method in ["POST", "PUT", "OPTIONS", "DELETE", "PATCH"] {
             for paid in [false, true] {
@@ -1115,9 +1125,10 @@ async fn paid_answers_kept_out_of_shared_caches() {
         let r = t.send("GET", "/a", &[("user-agent", BOT)]).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(all(&r, "cache-control"), ["no-store"], "{proto:?}");
-        let sig = signature(&t.challenge("/cached").await);
+        // Another query, so another purchase: `/cached` is paid for.
+        let sig = signature(&t.challenge("/cached?again").await);
         t.fake.script(vec![valid()], vec![settle_refused("no")]);
-        let r = t.paid_get("/cached", &sig).await;
+        let r = t.paid_get("/cached?again", &sig).await;
         assert_eq!(r.status, 402, "{proto:?}: {r:?}");
         assert_eq!(all(&r, "cache-control"), ["no-store"], "{proto:?}");
 
@@ -1166,5 +1177,84 @@ async fn in_flight_cap_spans_reloads() {
         for h in held {
             assert_eq!(h.await.unwrap(), 402);
         }
+    }
+}
+
+/// The ticket of the offer in `required`. Never put it in a failure message.
+fn ticket_of(required: &Value) -> String {
+    let ticket = required["extensions"]["anvil-ticket"]["info"]["ticket"].as_str();
+    let ticket = ticket.expect("no ticket in the offer").to_owned();
+    assert_eq!(ticket.len(), 32);
+    assert!(ticket.bytes().all(|b| b.is_ascii_hexdigit()));
+    ticket
+}
+
+/// Regression: a ticket shared between offers would let whoever saw one offer pass for the
+/// customer of another. The first 402 and a refusal's 402 each carry their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_offer_has_its_own_ticket() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let first = t.challenge("/a").await;
+        let second = t.challenge("/a").await;
+        t.fake.script(vec![invalid()], vec![settled()]);
+        let r = t.paid_get("/a", &signature(&first)).await;
+        assert_eq!(r.status, 402, "{proto:?}");
+        let refused = r.decoded("payment-required");
+        let tickets = [&first, &second, &refused].map(ticket_of);
+        assert!(tickets[0] != tickets[1], "{proto:?}: shared");
+        assert!(tickets[2] != tickets[0], "{proto:?}: shared");
+        assert!(tickets[2] != tickets[1], "{proto:?}: shared");
+        let extension = &first["extensions"]["anvil-ticket"];
+        assert_eq!(
+            extension["schema"],
+            json!({
+                "type": "object",
+                "properties": {"ticket": {"type": "string"}},
+                "required": ["ticket"],
+            }),
+        );
+    }
+}
+
+/// Regression: the ticket, which proves who was offered the payment, handed to the
+/// facilitator. A client that drops it can still pay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_facilitator_never_sees_a_ticket() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let required = t.challenge("/a").await;
+        let ticket = ticket_of(&required);
+        let r = t.paid_get("/a", &signature(&required)).await;
+        assert_eq!(r.status, 200, "{proto:?}");
+        let bodies = t.fake.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "{proto:?}: verify and settle");
+        for (n, body) in bodies.iter().enumerate() {
+            let body = body.to_string();
+            assert!(!body.contains("anvil-ticket"), "{proto:?} call {n}: key");
+            assert!(!body.contains("extensions"), "{proto:?} call {n}: empty");
+            assert!(!body.contains(&ticket), "{proto:?} call {n}: value");
+        }
+        // Another path: `/a` is paid for.
+        let required = t.challenge("/b").await;
+        let r = t
+            .paid_get("/b", &without_ticket(&signature(&required)))
+            .await;
+        assert_eq!(r.status, 200, "{proto:?}: without a ticket");
+    }
+}
+
+/// Regression: the ticket written to the access log, where a reader could use it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ticket_is_not_logged() {
+    for proto in PROTOS {
+        let t = setup(proto).await;
+        let required = t.challenge("/a").await;
+        let ticket = ticket_of(&required);
+        t.line(1).await;
+        let r = t.paid_get("/a", &signature(&required)).await;
+        assert_eq!(r.status, 200, "{proto:?}");
+        t.line(2).await;
+        assert!(!t.anvil.log.text().contains(&ticket), "{proto:?}: logged");
     }
 }

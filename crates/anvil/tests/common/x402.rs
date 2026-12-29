@@ -5,10 +5,12 @@
 
 use super::*;
 use anvil::AccessLog;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -90,8 +92,12 @@ pub struct Fake {
     pub settle: Queue,
     /// Request paths seen, in order.
     pub calls: Arc<Mutex<Vec<String>>>,
+    /// The request line and headers of each call.
+    pub heads: Arc<Mutex<Vec<String>>>,
     /// The `Authorization` header of each call that had one.
     pub auth: Arc<Mutex<Vec<String>>>,
+    /// The JSON body of each call, in order.
+    pub bodies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Fake {
@@ -112,6 +118,41 @@ impl Fake {
     pub fn settles(&self) -> usize {
         self.count("/settle")
     }
+
+    /// The JSON body of each call to `suffix`, in order. Never print one: it holds a payment.
+    pub fn sent_to(&self, suffix: &str) -> Vec<Value> {
+        let calls = self.calls.lock().unwrap();
+        let bodies = self.bodies.lock().unwrap();
+        let both = calls.iter().zip(bodies.iter());
+        let to = both.filter(|(path, _)| path.ends_with(suffix));
+        to.map(|(_, body)| body.clone()).collect()
+    }
+
+    /// Whether every settle call carried the authorization of `sig`, and there were `n`.
+    pub fn settled_only(&self, sig: &str, n: usize) -> bool {
+        let nonce = nonce_of(sig);
+        let sent = self.sent_to("/settle");
+        sent.len() == n
+            && sent
+                .iter()
+                .all(|b| b["paymentPayload"]["payload"]["authorization"]["nonce"] == nonce)
+    }
+}
+
+/// The decoded payment of a `PAYMENT-SIGNATURE`.
+pub fn payment_of(sig: &str) -> Value {
+    serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap()
+}
+
+pub fn nonce_of(sig: &str) -> Value {
+    payment_of(sig)["payload"]["authorization"]["nonce"].clone()
+}
+
+/// `sig` with `edit` applied to its payment.
+pub fn edited(sig: &str, edit: impl FnOnce(&mut Value)) -> String {
+    let mut payment = payment_of(sig);
+    edit(&mut payment);
+    STANDARD.encode(payment.to_string())
 }
 
 /// A fake facilitator at `https://127.0.0.1:<port>/base`, its certificate signed by `ca`.
@@ -133,18 +174,24 @@ pub async fn fake(ca: &Ca) -> Fake {
     let settle: Queue = Arc::new(Mutex::new(vec![settled()]));
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let auth: Arc<Mutex<Vec<String>>> = Arc::default();
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let h = heads.clone();
     let (v, s, c, au) = (verify.clone(), settle.clone(), calls.clone(), auth.clone());
+    let b = bodies.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
-            let (acceptor, v, s, c, au) = (
+            let h = h.clone();
+            let (acceptor, v, s, c, au, b) = (
                 acceptor.clone(),
                 v.clone(),
                 s.clone(),
                 c.clone(),
                 au.clone(),
+                b.clone(),
             );
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
@@ -152,9 +199,13 @@ pub async fn fake(ca: &Ca) -> Fake {
                 };
                 let mut r = Reader::new(tls);
                 while let Some(head) = r.read_head().await {
-                    if r.read_body(&head).await.is_none() {
+                    let Some(sent) = r.read_body(&head).await else {
                         return;
+                    };
+                    if let Ok(sent) = serde_json::from_slice(&sent) {
+                        b.lock().unwrap().push(sent);
                     }
+                    h.lock().unwrap().push(head.clone());
                     let path = head.split(' ').nth(1).unwrap_or("").to_owned();
                     c.lock().unwrap().push(path.clone());
                     if let Some(a) = header(&head, "authorization") {
@@ -194,7 +245,9 @@ pub async fn fake(ca: &Ca) -> Fake {
         verify,
         settle,
         calls,
+        heads,
         auth,
+        bodies,
     }
 }
 
@@ -223,7 +276,7 @@ pub struct T {
 
 /// Bots' GETs are payment-gated at the default price (0.25 USD, 250000 atomic); `/cheap`
 /// costs 0.05 on the site; `/denied` is denied; `/local` is answered locally; the upstream
-/// answers `/broken` with a 500, holds `/held-<n>` until `T::held[n]` opens, and answers
+/// answers `/broken` with a 500 (and `/flaky` with one the second time), holds `/held-<n>` until `T::held[n]` opens, and answers
 /// everything else with `UPSTREAM_BODY`.
 pub fn config_text(
     proto: Proto,
@@ -308,6 +361,8 @@ async fn setup_on(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> S
         tokio::sync::watch::channel(false),
     ];
     let opens = [held[0].1.clone(), held[1].1.clone()];
+    // `/flaky` answers 500 to its second request only.
+    let flaky = AtomicUsize::new(0);
     let up = upstream(move |r| {
         let line = r.request_line();
         if let Some(n) = (0..opens.len()).find(|n| line.contains(&format!("/held-{n} "))) {
@@ -318,7 +373,8 @@ async fn setup_on(proto: Proto, edit: impl FnOnce(String, &std::path::Path) -> S
         // Payment headers no upstream may set on a gated response.
         let forged = "Payment-Response: forged\r\nPayment-Required: forged\r\n";
         let write = |s: String| vec![Step::Write(s.into_bytes())];
-        if line.contains("/broken") {
+        let failing = line.contains("/flaky") && flaky.fetch_add(1, Ordering::SeqCst) == 1;
+        if failing || line.contains("/broken") {
             write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\noops".into())
         } else if line.contains("/cached") {
             write(format!(
@@ -508,6 +564,27 @@ impl T {
         self.paid_get(path, &signature(&required)).await
     }
 
+    /// Waits for the `total` lines of the requests made so far, then returns the `count` of
+    /// them that have all of `want`'s fields, failing unless there are exactly that many.
+    /// A line is written after its answer is sent, so two requests can log in either order:
+    /// only a line that no request can overtake may be read by position, with [`T::line`].
+    pub async fn found(&self, total: usize, count: usize, want: &[(&str, Value)]) -> Vec<Value> {
+        let lines = self.anvil.log.lines(total).await;
+        assert_eq!(lines.len(), total, "{:?}: {lines:?}", self.proto);
+        let found: Vec<_> = lines
+            .iter()
+            .filter(|l| want.iter().all(|(key, value)| l[*key] == *value))
+            .cloned()
+            .collect();
+        assert_eq!(found.len(), count, "{:?} {want:?}: {lines:?}", self.proto);
+        found
+    }
+
+    /// [`T::found`] for exactly one line.
+    pub async fn one(&self, total: usize, want: &[(&str, Value)]) -> Value {
+        self.found(total, 1, want).await.remove(0)
+    }
+
     /// The `n`th log line (1-based), waiting for it.
     pub async fn line(&self, n: usize) -> Value {
         let lines = self.anvil.log.lines(n).await;
@@ -520,9 +597,10 @@ impl T {
 /// `accepted` is the offer, `value` its amount, `to` its payTo, and the validity window spans
 /// now and ends `maxTimeoutSeconds` later, as a client following the spec signs it. Each call
 /// has a new nonce, so it is a new authorization; reuse the string to replay one. The signature
-/// bytes are a placeholder; the fake facilitator decides validity.
+/// bytes are a placeholder; the fake facilitator decides validity. The offer's `extensions`
+/// are sent back, as clients do.
 pub fn signature(required: &Value) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static NONCE: AtomicU64 = AtomicU64::new(1);
     let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
     let offer = &required["accepts"][0];
@@ -530,7 +608,7 @@ pub fn signature(required: &Value) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let payment = json!({
+    let mut payment = json!({
         "x402Version": 2,
         "resource": required["resource"],
         "accepted": offer,
@@ -546,7 +624,17 @@ pub fn signature(required: &Value) -> String {
             }
         }
     });
+    if let Some(extensions) = required.get("extensions") {
+        payment["extensions"] = extensions.clone();
+    }
     STANDARD.encode(payment.to_string())
+}
+
+/// `sig` as a client that drops the offer's `extensions` sends it.
+pub fn without_ticket(sig: &str) -> String {
+    let mut p: Value = serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+    p.as_object_mut().unwrap().remove("extensions");
+    STANDARD.encode(p.to_string())
 }
 
 pub fn scheme(proto: Proto) -> &'static str {
@@ -554,4 +642,63 @@ pub fn scheme(proto: Proto) -> &'static str {
         Proto::H1 => "http",
         Proto::H2 => "https",
     }
+}
+
+/// Polls `done` until it holds, failing after `WAIT`.
+pub async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: not within {WAIT:?}"));
+}
+
+// ---- the `Payment` scheme ----
+// No message here prints a whole answer: a 402's offer has a ticket.
+
+/// The one `WWW-Authenticate: Payment` challenge of a 402, as a client echoes it.
+pub fn challenge(r: &Resp) -> Value {
+    assert_eq!(r.status, 402, "status {}", r.status);
+    assert_eq!(r.header("cache-control"), Some("no-store"), "cache-control");
+    let all: Vec<_> = r.headers.get_all("www-authenticate").iter().collect();
+    let [one] = all[..] else {
+        panic!("not one challenge: {}", all.len())
+    };
+    let params = one.to_str().unwrap().strip_prefix("Payment ").unwrap();
+    let pairs = params.split(", ").map(|p| {
+        let (k, v) = p.split_once('=').unwrap();
+        let v = v.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+        (k.to_owned(), json!(v))
+    });
+    Value::Object(pairs.collect())
+}
+
+/// What a client signs for `challenge`: its own amount and recipient, for a minute.
+pub fn credential(challenge: &Value) -> Value {
+    let request = challenge["request"].as_str().unwrap();
+    let request: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(request).unwrap()).unwrap();
+    let text = |k: &str| challenge[k].as_str().unwrap();
+    let nonce = &anvil_x402::auth_scheme::nonces(text("id"), text("realm"))[1];
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    json!({
+        "challenge": challenge,
+        "payload": {
+            "type": "authorization",
+            "from": PAYER,
+            "to": request["recipient"],
+            "value": request["amount"],
+            "validAfter": "0",
+            "validBefore": (now.as_secs() + 60).to_string(),
+            "nonce": nonce,
+            "signature": format!("0x{}", "00".repeat(65)),
+        }
+    })
+}
+
+/// `credential` as `Authorization` sends it.
+pub fn sent(credential: &Value) -> String {
+    let token = URL_SAFE_NO_PAD.encode(credential.to_string());
+    format!("Payment {token}")
 }

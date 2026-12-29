@@ -16,7 +16,7 @@ use anvil_policy::{CompiledX402, Policy, X402Auth};
 use anvil_proxy::{Resolve, Upstreams};
 use anvil_tls::{CertStore, SniResolver};
 use anvil_x402::auth_scheme::ChallengeKeys;
-use anvil_x402::{Facilitator, FacilitatorAuth, FacilitatorConfig, ReplaySet};
+use anvil_x402::{Facilitator, FacilitatorAuth, FacilitatorConfig, InstanceId, ReplaySet};
 use arc_swap::ArcSwap;
 use rustls::RootCertStore;
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,9 @@ impl Runtime {
         let facilitator = match policy.x402() {
             None => None,
             Some(x) => Some(Arc::new(
-                facilitator(x, roots)?.with_permits(payments.permits.clone()),
+                facilitator(x, roots)?
+                    .with_permits(payments.permits.clone())
+                    .with_instance(payments.instance()?),
             )),
         };
         let replay = facilitator.as_ref().map(|_| payments.replay.clone());
@@ -124,6 +126,9 @@ struct PaymentState {
     /// The key of `Payment` challenges when no file gives one: a reload leaves the
     /// challenges already sent valid.
     own_key: OnceLock<Arc<ChallengeKeys>>,
+    /// What a payment helper knows this process by: a reload keeps it, so that a payment
+    /// made before it can still be asked about.
+    instance: OnceLock<InstanceId>,
 }
 
 impl PaymentState {
@@ -132,7 +137,16 @@ impl PaymentState {
             permits: Arc::new(Semaphore::new(anvil_x402::MAX_IN_FLIGHT)),
             replay: Arc::default(),
             own_key: OnceLock::new(),
+            instance: OnceLock::new(),
         }
+    }
+
+    fn instance(&self) -> Result<InstanceId, String> {
+        if let Some(id) = self.instance.get() {
+            return Ok(*id);
+        }
+        let id = InstanceId::random().map_err(|m| format!("x402 facilitator: {m}"))?;
+        Ok(*self.instance.get_or_init(|| id))
     }
 
     /// The keys in `file`, or the process's own. Messages never hold file content.

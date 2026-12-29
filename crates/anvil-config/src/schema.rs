@@ -245,7 +245,8 @@ pub struct X402 {
     pub asset_version: String,
     /// Receiving address: `0x` plus 40 hex digits.
     pub pay_to: String,
-    /// https URL of the facilitator.
+    /// https URL of the facilitator, or `unix:/absolute/path`, the socket of a payment
+    /// helper on this host (`auth = "none"` only).
     pub facilitator: String,
     #[serde(default)]
     pub auth: X402Auth,

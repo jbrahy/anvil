@@ -2,8 +2,8 @@
 //! throwaway rcgen test CA. Nothing here contacts a real facilitator, chain, wallet or API.
 
 use anvil_x402::{
-    FacError, Facilitator, FacilitatorAuth, FacilitatorConfig, Jwt, MAX_FIELD_BYTES, MAX_IN_FLIGHT,
-    PaymentRequirements, SETTLE_RESERVE,
+    FacError, Facilitator, FacilitatorAuth, FacilitatorConfig, InstanceId, Jwt, MAX_FIELD_BYTES,
+    MAX_IN_FLIGHT, PaymentRequirements, SETTLE_RESERVE,
 };
 use base64::{
     Engine as _, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD,
@@ -18,6 +18,7 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
@@ -42,6 +43,7 @@ enum Mode {
 struct Seen {
     path: String,
     auth: Option<String>,
+    instance: Option<String>,
     body: Vec<u8>,
 }
 
@@ -54,7 +56,7 @@ struct Fake {
 
 impl Fake {
     fn url(&self) -> String {
-        format!("https://127.0.0.1:{}/base", self.addr.port())
+        format!("https://{}/base", self.addr)
     }
 
     fn facilitator(&self, auth: FacilitatorAuth) -> Facilitator {
@@ -74,6 +76,11 @@ impl Fake {
 }
 
 async fn fake(mode: Mode) -> Fake {
+    fake_on(mode, "127.0.0.1").await
+}
+
+/// A fake that listens on, and has its certificate for, the loopback address `ip`.
+async fn fake_on(mode: Mode, ip: &str) -> Fake {
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
@@ -81,7 +88,8 @@ async fn fake(mode: Mode) -> Fake {
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
     let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-    leaf.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let ip: std::net::IpAddr = ip.parse().unwrap();
+    leaf.subject_alt_names = vec![rcgen::SanType::IpAddress(ip)];
     let leaf_key = rcgen::KeyPair::generate().unwrap();
     let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
 
@@ -97,7 +105,7 @@ async fn fake(mode: Mode) -> Fake {
     )
     .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(server));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let gate = Arc::new(Semaphore::new(0));
@@ -144,10 +152,15 @@ async fn handle(
         .headers()
         .get("authorization")
         .map(|v| v.to_str().unwrap().to_owned());
+    let instance = req
+        .headers()
+        .get("anvil-instance")
+        .map(|v| v.to_str().unwrap().to_owned());
     let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
     seen.lock().unwrap().push(Seen {
         path: path.clone(),
         auth,
+        instance,
         body,
     });
     let answer = if path.ends_with("/verify") {
@@ -799,4 +812,231 @@ async fn negative_answers_reach_the_caller() {
         .unwrap();
     assert!(!s.success);
     assert_eq!(s.error_reason.as_deref(), Some("nonce_already_used"));
+}
+
+/// Regression caught: a facilitator's `transaction` or `network` of any length reaching a
+/// response header and the replay record; or a named transaction cut to nothing, which would
+/// make a payment that may have been collected read as refused.
+#[tokio::test]
+async fn a_long_transaction_and_network_are_cut() {
+    let long = "a".repeat(60_000);
+    let cases = [
+        (long.clone(), long[..MAX_FIELD_BYTES].to_owned()),
+        ("0x\\u00e9".to_owned(), "invalid".to_owned()),
+        (String::new(), String::new()),
+    ];
+    for (sent, want) in cases {
+        // One field at a time: two this long would pass the response cap.
+        for field in ["transaction", "network"] {
+            for success in [false, true] {
+                let body = format!(r#"{{"success":{success},"{field}":"{sent}"}}"#);
+                let f = fake(Mode::Json(body.leak())).await;
+                let s = f
+                    .facilitator(FacilitatorAuth::None)
+                    .settle(&client_payment(), &requirements())
+                    .await
+                    .unwrap();
+                assert_eq!(s.success, success);
+                let got = match field {
+                    "transaction" => s.transaction,
+                    _ => s.network,
+                };
+                assert!(got == want, "{field}: {} bytes", got.len());
+            }
+        }
+    }
+}
+
+/// Regression caught: the brackets of an IPv6 address in a URL handed to the certificate
+/// check and the connect, neither of which takes them.
+#[tokio::test]
+async fn an_ipv6_literal_url_connects() {
+    let fake = fake_on(Mode::Ok, "::1").await;
+    assert!(fake.url().starts_with("https://[::1]:"));
+    let answer = fake
+        .facilitator(FacilitatorAuth::None)
+        .verify(&client_payment(), &requirements())
+        .await;
+    assert!(answer.unwrap().is_valid);
+}
+
+// ---- a payment helper on a Unix socket ----
+
+/// What the helper's socket was sent: the request line, the headers and the body.
+type Heads = Arc<Mutex<Vec<(String, hyper::HeaderMap, Vec<u8>)>>>;
+
+#[derive(Clone, Copy)]
+enum Helper {
+    Ok,
+    /// Takes the request and closes without a word.
+    Cut,
+    Hang,
+    Status(u16),
+    Huge,
+}
+
+/// A directory of its own under the target directory: a socket path has little room.
+fn socket_dir() -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("u{}-{n}", std::process::id());
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::create_dir(&dir);
+    let _ = std::fs::remove_file(dir.join("s"));
+    dir
+}
+
+fn unix_fake(mode: Helper) -> (String, Heads) {
+    let socket = socket_dir().join("s");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let heads: Heads = Arc::default();
+    let seen = heads.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen = seen.clone();
+                    async move {
+                        use http_body_util::BodyExt;
+                        let line = format!("{} {}", req.method(), req.uri());
+                        let headers = req.headers().clone();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        seen.lock().unwrap().push((line, headers, body.to_vec()));
+                        let answer = r#"{"isValid":true,"success":true,"transaction":"0x1",
+                            "network":"n"}"#;
+                        let mut response = Response::new(answer.to_owned());
+                        match mode {
+                            Helper::Ok => {}
+                            Helper::Cut => return Err(std::io::Error::other("cut")),
+                            Helper::Hang => std::future::pending().await,
+                            Helper::Status(s) => *response.status_mut() = s.try_into().unwrap(),
+                            Helper::Huge => *response.body_mut() = " ".repeat(65 * 1024),
+                        }
+                        Ok(response)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    (format!("unix:{}", socket.display()), heads)
+}
+
+fn helper(url: &str, instance: InstanceId) -> Facilitator {
+    let cfg = FacilitatorConfig {
+        url: url.to_owned(),
+        auth: FacilitatorAuth::None,
+    };
+    Facilitator::new(cfg, RootCertStore::empty())
+        .unwrap()
+        .with_instance(instance)
+}
+
+fn instances(heads: &Heads) -> Vec<String> {
+    let heads = heads.lock().unwrap();
+    heads
+        .iter()
+        .map(|(_, h, _)| h["anvil-instance"].to_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Regression caught: a `unix:` facilitator not reached over its socket, or without the id
+/// the helper binds each payment to, or an id that changes from call to call, so that a
+/// customer who asks again is refused what they paid for.
+#[tokio::test]
+async fn a_unix_facilitator_is_called_over_its_socket_with_the_instance() {
+    let (url, heads) = unix_fake(Helper::Ok);
+    let id = InstanceId::random().unwrap();
+    let client = helper(&url, id);
+    let payment = json!({"x402Version": 2});
+    let v = client.verify(&payment, &requirements()).await.unwrap();
+    assert!(v.is_valid);
+    let s = client.settle(&payment, &requirements()).await.unwrap();
+    assert!(s.success);
+    // A client rebuilt on a reload is given the same id.
+    let again = helper(&url, id);
+    again.settle(&payment, &requirements()).await.unwrap();
+    let lines: Vec<String> = heads.lock().unwrap().iter().map(|h| h.0.clone()).collect();
+    assert_eq!(lines, ["POST /verify", "POST /settle", "POST /settle"]);
+    let body: Value = serde_json::from_slice(&heads.lock().unwrap()[1].2).unwrap();
+    assert_eq!(body["paymentPayload"], payment);
+    let ids = instances(&heads);
+    let hex = |i: &String| i.len() == 32 && i.bytes().all(|b| b.is_ascii_hexdigit());
+    assert!(ids.iter().all(hex), "not 32 hex digits");
+    assert!(ids.iter().all(|i| *i == ids[0]), "the id changed");
+    // Never printed: whoever holds it can have a paid page answered again.
+    assert!(!format!("{client:?} {id:?}").contains(&ids[0]), "printed");
+    let other = helper(&url, InstanceId::random().unwrap());
+    other.settle(&payment, &requirements()).await.unwrap();
+    assert!(instances(&heads)[3] != ids[0], "two processes, one id");
+}
+
+/// Regression caught: the id of this process sent to an outside company.
+#[tokio::test]
+async fn an_https_facilitator_gets_no_instance() {
+    let f = fake(Mode::Ok).await;
+    let id = InstanceId::random().unwrap();
+    let client = f.facilitator(FacilitatorAuth::None).with_instance(id);
+    let payment = json!({"x402Version": 2});
+    client.verify(&payment, &requirements()).await.unwrap();
+    client.settle(&payment, &requirements()).await.unwrap();
+    assert!(f.seen().iter().all(|s| s.instance.is_none()), "it was sent");
+    assert_eq!(f.seen().len(), 2);
+}
+
+/// Regression caught: a helper that is down, hangs, is cut off or answers nonsense taken as
+/// an answer.
+#[tokio::test]
+async fn a_unix_facilitator_that_gives_no_answer_is_an_error() {
+    let id = InstanceId::random().unwrap();
+    let payment = json!({"x402Version": 2});
+    let quick = Duration::from_millis(500);
+    for (mode, error) in [
+        (Helper::Cut, FacError::Transport),
+        (Helper::Hang, FacError::Timeout),
+        (Helper::Status(404), FacError::Bad),
+        (Helper::Huge, FacError::Bad),
+    ] {
+        let (url, _) = unix_fake(mode);
+        let client = helper(&url, id).with_timeouts(quick, quick);
+        let got = client.settle(&payment, &requirements()).await;
+        assert_eq!(got.unwrap_err(), error);
+    }
+    let gone = format!("unix:{}", socket_dir().join("s").display());
+    let got = helper(&gone, id).settle(&payment, &requirements()).await;
+    assert_eq!(got.unwrap_err(), FacError::Transport);
+}
+
+/// Regression caught: a socket path read as something else, or a CDP key put to use on a
+/// socket, where its token names no host.
+#[test]
+fn a_unix_url_is_an_absolute_path_without_credentials() {
+    let refused = |url: &str, auth| {
+        let cfg = FacilitatorConfig {
+            url: url.to_owned(),
+            auth,
+        };
+        Facilitator::new(cfg, RootCertStore::empty()).is_err()
+    };
+    assert!(!refused("unix:/run/pay/s", FacilitatorAuth::None));
+    for url in [
+        "unix:",
+        "unix:pay.sock",
+        "unix:./pay.sock",
+        "http://f.invalid",
+    ] {
+        assert!(refused(url, FacilitatorAuth::None), "{url}");
+    }
+    let cdp = FacilitatorAuth::Cdp {
+        key_id: KEY_ID.to_owned(),
+        key_secret: String::new(),
+    };
+    assert!(refused("unix:/run/pay/s", cdp));
 }

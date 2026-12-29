@@ -6,7 +6,7 @@
 
 use crate::{Config, Diagnostic};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Directories too broad to grant or serve as a whole: the sandbox (`anvil::sandbox`) grants only the file
 /// for a config file sitting directly in one, and a static root may not be one (or hold
@@ -443,6 +443,57 @@ pub fn static_root_problems(
         }
     }
     out
+}
+
+/// The socket path of a `facilitator = "unix:/absolute/path"`, or why it is not one (the
+/// reason continues "the socket path after unix: ..."). `None` for any other URL.
+pub fn unix_socket(url: &str) -> Option<Result<&Path, &'static str>> {
+    let text = url.strip_prefix("unix:")?;
+    let path = Path::new(text);
+    Some(if !path.is_absolute() {
+        Err("must be absolute")
+    } else if path.components().any(|c| c == Component::ParentDir) {
+        Err("must not contain \"..\"")
+    } else if text.ends_with('/') || text.ends_with("/.") || path.file_name().is_none() {
+        Err("must name the socket itself")
+    } else {
+        Ok(path)
+    })
+}
+
+/// Shared directories, and ones other programs keep files in. Never the directory of a
+/// socket anvil relies on: anybody who can write there can put their own socket in its
+/// place, and where the sandbox confines, the rights an admin socket's directory gets
+/// (removing and renaming entries anywhere beneath it) would reach files that are not
+/// anvil's. `$HOME` counts as one too.
+pub const SHARED_SOCKET_DIRS: &[&str] = &[
+    "/", "/run", "/var/run", "/tmp", "/var/tmp", "/etc", "/root", "/home", "/var", "/opt", "/srv",
+    "/usr",
+];
+
+/// `SHARED_SOCKET_DIRS` and `$HOME`, resolved (those that exist), `/` always.
+pub fn shared_socket_dirs() -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("/")];
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for p in SHARED_SOCKET_DIRS.iter().map(PathBuf::from).chain(home) {
+        if p.is_absolute()
+            && let Ok(r) = std::fs::canonicalize(&p)
+        {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Whether `dir`, as written or as it resolves, is one of [`shared_socket_dirs`].
+pub fn is_shared_socket_dir(dir: &Path) -> bool {
+    let home = std::env::var_os("HOME");
+    let written = SHARED_SOCKET_DIRS.iter().map(Path::new);
+    let mut written = written.chain(home.as_deref().map(Path::new));
+    let shared = shared_socket_dirs();
+    written.any(|s| s == dir)
+        || shared.iter().any(|s| s == dir)
+        || std::fs::canonicalize(dir).is_ok_and(|r| shared.contains(&r))
 }
 
 /// What [`static_root_problems`] could not check and does not refuse: a secret file this

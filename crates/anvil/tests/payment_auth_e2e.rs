@@ -20,23 +20,6 @@ fn on(cfg: &str) -> String {
     cfg.replace("[x402]\n", "[x402]\npayment_auth = true\n")
 }
 
-/// The one `WWW-Authenticate: Payment` challenge of a 402, as a client echoes it.
-fn challenge(r: &Resp) -> Value {
-    assert_eq!(r.status, 402, "{r:?}");
-    assert_eq!(r.header("cache-control"), Some("no-store"), "{r:?}");
-    let all: Vec<_> = r.headers.get_all("www-authenticate").iter().collect();
-    let [one] = all[..] else {
-        panic!("not one challenge: {r:?}")
-    };
-    let params = one.to_str().unwrap().strip_prefix("Payment ").unwrap();
-    let pairs = params.split(", ").map(|p| {
-        let (k, v) = p.split_once('=').unwrap();
-        let v = v.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
-        (k.to_owned(), json!(v))
-    });
-    Value::Object(pairs.collect())
-}
-
 fn problem(r: &Resp) -> String {
     let kind = r.header("content-type");
     assert_eq!(kind, Some("application/problem+json"), "{r:?}");
@@ -49,32 +32,6 @@ fn problem(r: &Resp) -> String {
 fn now() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     now.as_secs()
-}
-
-/// What a client signs for `challenge`: its own amount and recipient, for a minute.
-fn credential(challenge: &Value) -> Value {
-    let request = challenge["request"].as_str().unwrap();
-    let request: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(request).unwrap()).unwrap();
-    let text = |k: &str| challenge[k].as_str().unwrap();
-    let nonce = &anvil_x402::auth_scheme::nonces(text("id"), text("realm"))[1];
-    json!({
-        "challenge": challenge,
-        "payload": {
-            "type": "authorization",
-            "from": PAYER,
-            "to": request["recipient"],
-            "value": request["amount"],
-            "validAfter": "0",
-            "validBefore": (now() + 60).to_string(),
-            "nonce": nonce,
-            "signature": format!("0x{}", "00".repeat(65)),
-        }
-    })
-}
-
-fn sent(credential: &Value) -> String {
-    let token = URL_SAFE_NO_PAD.encode(credential.to_string());
-    format!("Payment {token}")
 }
 
 /// A bot's GET with `headers`.
@@ -117,18 +74,25 @@ async fn a_payment_client_pays() {
         assert_eq!(seen.len(), 1);
         assert!(!seen[0].head.to_ascii_lowercase().contains("authorization"));
 
-        let line = t.line(2).await;
-        assert_eq!(line["x402"], "paid", "{line}");
+        let line = t
+            .one(2, &[("path", json!("/a")), ("x402", json!("paid"))])
+            .await;
         assert_eq!(line["payment_protocol"], "payment", "{line}");
         assert_eq!(line["payer"], PAYER, "{line}");
-        assert!(t.line(1).await.get("payment_protocol").is_none());
+        let line = t
+            .one(2, &[("path", json!("/a")), ("x402", json!("challenged"))])
+            .await;
+        assert!(line.get("payment_protocol").is_none(), "{line}");
 
         // An x402 client on the same route: as without the option, a challenge apart.
-        let r = t.pay("/a").await;
+        let r = t.pay("/b").await;
         assert_eq!(r.status, 200, "{r:?}");
         assert_eq!(r.decoded("payment-response")["success"], true);
         assert!(r.header("payment-receipt").is_none(), "{r:?}");
-        assert_eq!(t.line(4).await["payment_protocol"], "x402");
+        let line = t
+            .one(4, &[("path", json!("/b")), ("x402", json!("paid"))])
+            .await;
+        assert_eq!(line["payment_protocol"], "x402", "{line}");
     }
 }
 
@@ -277,8 +241,9 @@ async fn an_authorization_is_charged_once() {
         }
         statuses.sort_unstable();
         assert_eq!(statuses, [200, 402], "{proto:?}");
+        // Sent again later it is the page paid for, at no charge.
         let r = bot(&t, "/a", &[("authorization", &pay)]).await;
-        assert_eq!(problem(&r), "invalid-challenge", "{proto:?}");
+        assert_eq!(r.status, 200, "{proto:?}: status {}", r.status);
 
         // The same signed message as an x402 payment.
         let required = first.decoded("payment-required");
@@ -309,23 +274,32 @@ async fn facilitator_failures() {
             "success": false, "errorReason": "late", "transaction": "0xfeed", "network": "n",
         }));
         let maybe = "may have gone through";
-        for (verify, settle, status, detail, retry) in [
-            (invalid(), settled(), 402, signature, false),
-            (Answer::Drop, settled(), 402, "", true),
-            (valid(), settle_refused("no_funds"), 402, "no_funds", false),
-            (valid(), Answer::Drop, 500, maybe, false),
+        // Each row its own path: an unresolved payment holds its path.
+        for (path, verify, settle, status, detail, retry) in [
+            ("/a", invalid(), settled(), 402, signature, false),
+            ("/b", Answer::Drop, settled(), 402, "", true),
             (
+                "/c",
+                valid(),
+                settle_refused("no_funds"),
+                402,
+                "no_funds",
+                false,
+            ),
+            ("/d", valid(), Answer::Drop, 500, maybe, true),
+            (
+                "/e",
                 valid(),
                 on_chain,
                 500,
                 "0xfeed: this payment may have gone through",
-                false,
+                true,
             ),
         ] {
             t.fake.script(vec![verify], vec![settle]);
-            let first = bot(&t, "/a", &[]).await;
+            let first = bot(&t, path, &[]).await;
             let pay = sent(&credential(&challenge(&first)));
-            let r = bot(&t, "/a", &[("authorization", &pay)]).await;
+            let r = bot(&t, path, &[("authorization", &pay)]).await;
             assert_eq!(r.status, status, "{proto:?}: {r:?}");
             if status == 402 {
                 assert_eq!(problem(&r), "verification-failed", "{proto:?}");
@@ -344,7 +318,7 @@ async fn facilitator_failures() {
             // The same by x402: as without the option, so no challenge to pay by instead.
             if t.fake.settles() > 0 {
                 let sig = common::x402::signature(&first.decoded("payment-required"));
-                let r = t.paid_get("/a", &sig).await;
+                let r = t.paid_get(&format!("{path}-x402"), &sig).await;
                 assert_eq!(r.status, 402, "{r:?}");
                 assert_eq!(r.decoded("payment-response")["success"], false);
                 assert!(r.header("www-authenticate").is_none(), "{r:?}");

@@ -1,4 +1,5 @@
-use crate::types::{PaymentPayload, PaymentRequirements};
+use crate::replay::Secret;
+use crate::types::{PaymentPayload, PaymentRequirements, TICKET_EXTENSION};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http::HeaderValue;
 use serde::Serialize;
@@ -104,6 +105,22 @@ pub fn decode_signature(header: &HeaderValue) -> Result<(PaymentPayload, Value),
         return Err(LocalReject::WrongVersion);
     }
     Ok((payment, raw))
+}
+
+/// Takes the ticket out of a parsed payment, so it is never sent on. The ticket extension is
+/// removed whatever it holds, and `extensions` with it if nothing else is left. `None` unless
+/// `info.ticket` is 32 hex digits; other members a client added are ignored. A payment
+/// without a ticket is not refused for it.
+pub fn take_ticket(raw: &mut Value) -> Option<Secret> {
+    let members = raw.as_object_mut()?;
+    let extensions = members.get_mut("extensions")?.as_object_mut()?;
+    let extension = extensions.remove(TICKET_EXTENSION)?;
+    if extensions.is_empty() {
+        members.remove("extensions");
+    }
+    let ticket = extension.get("info")?.get("ticket")?.as_str()?;
+    let good = ticket.len() == 32 && ticket.bytes().all(|b| b.is_ascii_hexdigit());
+    good.then(|| Secret::of(ticket))
 }
 
 /// Checks the payment against the offer, field by field: `x402Version` is 2; the
@@ -228,4 +245,52 @@ fn timestamp(object: &Map<String, Value>, key: &str) -> Result<u64, LocalReject>
     string(object, key)?
         .parse()
         .map_err(|_| LocalReject::MalformedAuthorization)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const GOOD: &str = "00112233445566778899aabbccddeeff";
+
+    fn echoing(info: Value) -> Value {
+        json!({"x402Version": 2, "extensions": {"anvil-ticket": {"info": info}}})
+    }
+
+    /// Regression: a ticket left in what the facilitator is sent, another extension lost
+    /// with it, or a member a client appended making the ticket unreadable.
+    #[test]
+    fn take_ticket_removes_it() {
+        let bare = json!({"x402Version": 2});
+        let mut raw = echoing(json!({"ticket": GOOD, "appended": true}));
+        let secret = take_ticket(&mut raw).expect("no ticket taken");
+        assert!(secret.matches(&Secret::of(GOOD)));
+        assert_eq!(raw, bare);
+
+        for info in [
+            json!({"ticket": &GOOD[1..]}),
+            json!({"ticket": format!("{GOOD}0")}),
+            json!({"ticket": "g".repeat(32)}),
+            json!({"ticket": 7}),
+            json!({}),
+            json!(GOOD),
+        ] {
+            let mut raw = echoing(info);
+            assert!(take_ticket(&mut raw).is_none());
+            assert!(raw == bare, "left in");
+        }
+
+        let other = json!({"x402Version": 2, "extensions": {"other": {"info": {}}}});
+        let mut raw = other.clone();
+        raw["extensions"]["anvil-ticket"] = json!({"info": {"ticket": GOOD}});
+        assert!(take_ticket(&mut raw).is_some());
+        assert_eq!(raw, other);
+
+        for unchanged in [bare, other, json!({"extensions": "?"}), json!(null)] {
+            let mut raw = unchanged.clone();
+            assert!(take_ticket(&mut raw).is_none());
+            assert_eq!(raw, unchanged);
+        }
+    }
 }

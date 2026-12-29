@@ -5,35 +5,25 @@
 use crate::server::Opened;
 use anvil_config::LoadedConfig;
 use anvil_config::schema::{Config, SandboxMode as ConfigMode};
-use anvil_sandbox::{SandboxEnvelope, SandboxMode, SandboxReport, SandboxSupport};
+use anvil_sandbox::{
+    RESOLVER_DIRS, RESOLVER_FILES, SandboxEnvelope, SandboxMode, SandboxReport, SandboxSupport,
+};
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// System files anvil (through the C library and its own crates) reads after startup, when
-/// present: name resolution (`getaddrinfo` threads, the ACME resolver), user and group
-/// lookups (`admin_group`, checked on every reload), the dynamic loader's cache (NSS
-/// modules are loaded on first lookup), randomness and the trust roots (`load_native_certs`
-/// on every reload with TLS upstreams or x402).
-const SYSTEM_READ: &[&str] = &[
-    "/etc/resolv.conf",
-    "/etc/hosts",
-    "/etc/nsswitch.conf",
-    "/etc/host.conf",
-    "/etc/gai.conf",
-    "/etc/passwd",
-    "/etc/group",
-    "/etc/ld.so.cache",
-    "/dev/urandom",
-    "/dev/random",
-];
+/// present, beside those of name resolution (`anvil_sandbox::RESOLVER_FILES`, for
+/// `getaddrinfo` threads and the ACME resolver): user and group lookups (`admin_group`,
+/// checked on every reload) and randomness.
+const SYSTEM_READ: &[&str] = &["/etc/passwd", "/etc/group", "/dev/urandom", "/dev/random"];
 
-/// System directories read after startup, when present: the trust root stores
-/// `rustls-native-certs` probes (and where their links lead), the NSS modules the C library
-/// loads on its first lookup, systemd-resolved's files (`/etc/resolv.conf` often links there,
-/// and the file is replaced, not rewritten), and this process's own `/proc` entry (a
-/// no-follow chmod of the admin socket goes through `/proc/self/fd` on older kernels).
+/// System directories read after startup, when present, beside
+/// `anvil_sandbox::RESOLVER_DIRS`: the trust root stores `rustls-native-certs` probes (and
+/// where their links lead; `load_native_certs` runs on every reload with TLS upstreams or
+/// x402), and this process's own `/proc` entry (a no-follow chmod of the admin socket goes
+/// through `/proc/self/fd` on older kernels).
 const SYSTEM_READ_DIRS: &[&str] = &[
     "/etc/ssl",
     "/etc/pki",
@@ -41,11 +31,6 @@ const SYSTEM_READ_DIRS: &[&str] = &[
     "/etc/security/certificates",
     "/usr/share/ca-certificates",
     "/usr/local/share/ca-certificates",
-    "/lib",
-    "/lib64",
-    "/usr/lib",
-    "/usr/lib64",
-    "/run/systemd/resolve",
     "/proc/self",
 ];
 
@@ -55,28 +40,6 @@ const SYSTEM_READ_WRITE: &[&str] = &["/dev/null"];
 /// System Unix sockets the C library's name service may connect to after startup, when
 /// present: systemd-resolved and systemd's user database (NSS modules), nscd.
 const SYSTEM_CONNECT: &[&str] = &["/run/systemd/resolve", "/run/systemd/userdb", "/run/nscd"];
-
-/// Directories never accepted as the admin socket's directory where the sandbox confines
-/// (with `$HOME`): shared ones, where the rights a socket directory gets (removing and
-/// renaming entries anywhere beneath it) would reach files that are not anvil's.
-const SHARED_SOCKET_DIRS: &[&str] = &[
-    "/", "/run", "/var/run", "/tmp", "/var/tmp", "/etc", "/root", "/home", "/var", "/opt", "/srv",
-    "/usr",
-];
-
-/// `SHARED_SOCKET_DIRS` and `$HOME`, resolved (those that exist), `/` always.
-fn shared_socket_dirs() -> Vec<PathBuf> {
-    let mut out = vec![PathBuf::from("/")];
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    for p in SHARED_SOCKET_DIRS.iter().map(PathBuf::from).chain(home) {
-        if p.is_absolute()
-            && let Ok(r) = std::fs::canonicalize(&p)
-        {
-            out.push(r);
-        }
-    }
-    out
-}
 
 /// Ok when every socket directory of `envelope` is dedicated: none of `shared`, and holding
 /// no other path of the envelope. Checked where the sandbox confines: the rights of a socket
@@ -239,6 +202,10 @@ enum Use {
     /// A directory read, never written (a `[handlers.static_files]` root, `conf.d`); never
     /// a broad directory.
     DirRead,
+    /// The directory of the payment helper's socket (`[x402] facilitator = "unix:..."`):
+    /// sockets beneath it may be connected to, and nothing there read or written. The
+    /// directory and not the socket, which a restarted helper makes anew.
+    ConnectDir,
     /// The directory the admin socket is made in (`SandboxEnvelope::socket_dirs`).
     SocketDir,
     /// The directory the sites' access log files are made and written in
@@ -305,6 +272,16 @@ fn needs(config: &Config, config_path: &Path) -> (Vec<Need>, Vec<(String, String
                 need(format!("[x402] {what}"), base.join(p), Use::File);
             }
         }
+    }
+    if let Some(x) = &config.x402
+        && let Some(Ok(socket)) = anvil_config::paths::unix_socket(&x.facilitator)
+        && let Some(dir) = socket.parent()
+    {
+        need(
+            "[x402] facilitator socket's directory".to_string(),
+            dir.to_path_buf(),
+            Use::ConnectDir,
+        );
     }
     if let Some(a) = &config.asn {
         need(
@@ -430,6 +407,7 @@ struct Grants<'a> {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
     sockets: Vec<PathBuf>,
+    connect: Vec<PathBuf>,
     logs: Vec<PathBuf>,
     unresolved: Vec<PathBuf>,
     warnings: Vec<String>,
@@ -608,6 +586,10 @@ impl Grants<'_> {
                 };
                 self.write.push(dir);
             }
+            Use::ConnectDir => {
+                let dir = self.dir(&n.what, &n.path)?;
+                self.connect.push(dir);
+            }
             Use::DirRead => {
                 let dir = self.dir(&n.what, &n.path)?;
                 if self.broad.contains(&dir) {
@@ -668,6 +650,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
         read: Vec::new(),
         write: Vec::new(),
         sockets: Vec::new(),
+        connect: Vec::new(),
         logs: Vec::new(),
         unresolved: Vec::new(),
         warnings: Vec::new(),
@@ -687,7 +670,12 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
         let r = g.extra("[global.sandbox] extra_read_write", p)?;
         g.write.push(r);
     }
-    for p in SYSTEM_READ.iter().chain(SYSTEM_READ_DIRS) {
+    for p in RESOLVER_FILES
+        .iter()
+        .chain(SYSTEM_READ)
+        .chain(RESOLVER_DIRS)
+        .chain(SYSTEM_READ_DIRS)
+    {
         match resolve(Path::new(p)) {
             Ok(r) => g.read.push(r),
             Err(_) => g.unresolved.push(PathBuf::from(p)),
@@ -712,7 +700,7 @@ fn plan_with(loaded: &LoadedConfig, broad: &[PathBuf], preview: bool) -> io::Res
             }
         }
     }
-    let mut connect = Vec::new();
+    let mut connect = std::mem::take(&mut g.connect);
     for p in SYSTEM_CONNECT {
         match resolve(Path::new(p)) {
             Ok(r) => connect.push(r),
@@ -757,7 +745,7 @@ const ROOT_NOTE: &str = "with its capabilities dropped it still owns root's file
                          [global] user is not applied";
 
 /// Said at startup (and by the preview) when Landlock applies: the system files in
-/// `SYSTEM_READ` are granted as files, so a rule holds the file present at startup.
+/// `SYSTEM_READ` and `RESOLVER_FILES` are granted as files, so a rule holds the file present at startup.
 const SYSTEM_FILES_NOTE: &str = "sandbox: system files such as /etc/resolv.conf, /etc/hosts, \
                                  /etc/passwd and /etc/group are granted as single files: once \
                                  one is replaced by a rename, name lookups can fail and a \
@@ -797,7 +785,7 @@ fn startup_plan(
         if let Some(why) = plan.broad_links.first() {
             return Err(io::Error::other(why.clone()));
         }
-        dedicated_socket_dirs(&plan.envelope, &shared_socket_dirs())?;
+        dedicated_socket_dirs(&plan.envelope, &anvil_config::paths::shared_socket_dirs())?;
     }
     Ok(plan)
 }
@@ -1241,6 +1229,10 @@ pub(crate) struct Guard {
     write: Vec<(PathBuf, Option<FileId>)>,
     /// Resolved socket directories.
     socket_dirs: Vec<PathBuf>,
+    /// Where sockets may be connected to, with their identity at startup: a rule holds that
+    /// directory. Kernels before Landlock ABI 9 do not restrict this, and a reload is held
+    /// to it on them too.
+    connect: Vec<(PathBuf, Option<FileId>)>,
     /// Resolved log directories, with their identity at startup: a rule holds that
     /// directory, so nothing can be made in another one, or in a new one put in its place.
     log_dirs: Vec<(PathBuf, Option<FileId>)>,
@@ -1278,6 +1270,11 @@ impl Guard {
                 .map(|p| (p.clone(), id(p)))
                 .collect(),
             socket_dirs: envelope.socket_dirs.clone(),
+            connect: envelope
+                .connect_sockets
+                .iter()
+                .map(|p| (p.clone(), id(p)))
+                .collect(),
             log_dirs: envelope
                 .log_dirs
                 .iter()
@@ -1407,6 +1404,15 @@ impl Guard {
                 Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
                 Err(_) => Some(outside("reading", "extra_read")),
             },
+            Use::ConnectDir => match beneath(&self.connect, &resolved) {
+                Ok(()) => None,
+                Err(Denied::ReplacedDir(d)) => Some(replaced_dir(what, path, &d)),
+                Err(_) => Some(format!(
+                    "sandbox: {what} {} is outside the sandbox fixed at startup; connecting \
+                     there takes a restart",
+                    path.display()
+                )),
+            },
             Use::SocketDir => (!self.socket_dirs.contains(&resolved)).then(|| {
                 format!(
                     "sandbox: {what} {} is not the admin socket directory fixed at startup; \
@@ -1456,6 +1462,7 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anvil_config::paths::{SHARED_SOCKET_DIRS, shared_socket_dirs};
 
     const ABI: SandboxSupport = SandboxSupport {
         landlock_abi: Some(10),
@@ -2050,6 +2057,87 @@ mod tests {
         gone.config.maps.get_mut("m").unwrap().file = "sub/m.map".into();
         let e = build_envelope(&gone).unwrap_err();
         assert!(e.to_string().contains("map \"m\" file"), "{e}");
+    }
+
+    /// A canonical directory beside this test binary, so under the target directory.
+    fn built_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let exe = std::env::current_exe().unwrap();
+        let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        (tmp, dir)
+    }
+
+    fn pays_through(socket: &Path) -> String {
+        format!(
+            "[x402]\npay_to = \"0x{}\"\nfacilitator = \"unix:{}\"\n",
+            "0".repeat(40),
+            socket.display()
+        )
+    }
+
+    /// Regression: the payment helper's directory granted more than connecting (anvil could
+    /// then read or replace what is there), or its socket alone, which a restarted helper
+    /// makes anew.
+    #[test]
+    fn the_payment_helpers_directory_is_a_connect_grant_only() {
+        let (_tmp, dir) = built_tempdir();
+        let conf = dir.join("conf");
+        let pay = dir.join("pay");
+        std::fs::create_dir(&conf).unwrap();
+        std::fs::create_dir(&pay).unwrap();
+        // The socket is not there: a helper that is down does not stop anvil.
+        let text = format!("{}{LISTENERS}", pays_through(&pay.join("pay.sock")));
+        let e = build_envelope(&loaded_from(&conf, &text)).unwrap();
+        assert!(e.connect_sockets.contains(&pay), "{e:?}");
+        let others = e.read_only.iter().chain(&e.read_write);
+        let others = others.chain(&e.socket_dirs).chain(&e.log_dirs);
+        for p in others {
+            assert!(!p.starts_with(&pay) && !pay.starts_with(p), "{e:?}");
+        }
+    }
+
+    /// Regression: a directory that is not there passed over, so that anvil starts, is
+    /// confined, and can never reach the helper.
+    #[test]
+    fn a_missing_payment_helper_directory_stops_the_start() {
+        let (_tmp, dir) = built_tempdir();
+        let text = format!("{}{LISTENERS}", pays_through(&dir.join("gone/pay.sock")));
+        let why = build_envelope(&loaded_from(&dir, &text))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("[x402] facilitator socket"), "{why}");
+    }
+
+    /// Regression: a reload that moves payments to a socket the confined process cannot
+    /// reach, taken: every sale would then fail.
+    #[test]
+    fn guard_refuses_a_payment_helper_outside_the_envelope() {
+        let (_tmp, dir) = built_tempdir();
+        let conf = dir.join("conf");
+        let pay = dir.join("pay");
+        let other = dir.join("other");
+        for d in [&conf, &pay, &other] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let refused = |guard: &Guard, path: &Path, socket: &Path| {
+            let text = format!("{}{LISTENERS}", pays_through(socket));
+            let config = anvil_config::parse_str(&text, path).unwrap();
+            guard.check_config(&config, path)
+        };
+        let (without, path) = guard_for(&conf, "");
+        let why = refused(&without, &path, &pay.join("pay.sock"));
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].contains("takes a restart"), "{why:?}");
+        let (with, path) = guard_for(&conf, &pays_through(&pay.join("pay.sock")));
+        assert!(refused(&with, &path, &pay.join("pay.sock")).is_empty());
+        assert!(refused(&with, &path, &pay.join("another.sock")).is_empty());
+        assert_eq!(refused(&with, &path, &other.join("pay.sock")).len(), 1);
+        // A new directory in its place is not the one the rule holds.
+        std::fs::remove_dir(&pay).unwrap();
+        std::fs::create_dir(dir.join("kept-inode")).unwrap();
+        std::fs::create_dir(&pay).unwrap();
+        let why = refused(&with, &path, &pay.join("pay.sock"));
+        assert_eq!(why.len(), 1, "{why:?}");
     }
 
     fn guard_for(dir: &Path, extra: &str) -> (Guard, PathBuf) {
@@ -2656,8 +2744,10 @@ mod tests {
         let (loaded, _logs) = logs_loaded(&dir);
         let plan = plan_with(&loaded, &[], false).unwrap();
         let mut missing = 0;
-        for p in SYSTEM_READ
+        for p in RESOLVER_FILES
             .iter()
+            .chain(SYSTEM_READ)
+            .chain(RESOLVER_DIRS)
             .chain(SYSTEM_READ_DIRS)
             .chain(SYSTEM_READ_WRITE)
             .chain(SYSTEM_CONNECT)
@@ -2725,6 +2815,7 @@ mod tests {
             read: Vec::new(),
             write: Vec::new(),
             sockets: Vec::new(),
+            connect: Vec::new(),
             logs: Vec::new(),
             unresolved: Vec::new(),
             warnings: Vec::new(),
