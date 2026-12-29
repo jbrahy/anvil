@@ -991,6 +991,53 @@ async fn status_exits_1_when_a_number_is_stuck() {
     drop(helper);
 }
 
+/// Regression caught: a monitor told all is well while the day's gas is used up, so that
+/// new payments are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_exits_1_when_the_days_gas_is_used() {
+    let shop = Arc::new(shop().await);
+    let helper = shop.started(&[]).await;
+    // A day's budget of one payment at its cap: nothing spent leaves room for that one.
+    let config = fs::read_to_string(shop.path("c")).unwrap();
+    let small = config.replace(
+        "max_gas_per_day_eth = \"0.0005\"",
+        "max_gas_per_day_eth = \"0.000005\"",
+    );
+    assert_ne!(small, config);
+    fs::write(shop.path("c"), small).unwrap();
+    let (code, text) = status_of(&shop).await;
+    assert_eq!(code, Some(0), "{text}");
+
+    shop.stand.mine_every(Duration::from_millis(200));
+    paid(&settle(&shop.socket(), &pay(&shop.payer, 1)).await);
+    helper.says("anvil-pay: settle paid").await;
+    let (code, text) = status_of(&shop).await;
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("DAILY LIMIT"), "{text}");
+}
+
+/// Regression caught: a monitor told all is well while a payment is open and no helper runs
+/// to follow it.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_exits_1_when_nothing_follows_an_open_payment() {
+    let shop = Arc::new(shop().await);
+    let mut helper = shop.started(&[]).await;
+    let settling = start(&shop.socket(), &pay(&shop.payer, 1));
+    until("sent", || shop.pool() == 1).await;
+    // Followed: a young open payment is nothing to act on.
+    let (code, text) = status_of(&shop).await;
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("not yet final: 0"), "{text}");
+
+    helper.child.kill().unwrap();
+    helper.exit().await;
+    let (code, text) = status_of(&shop).await;
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("NOT FOLLOWED"), "{text}");
+    assert!(!text.contains("STUCK"), "{text}");
+    settling.abort();
+}
+
 /// Regression caught: the key, a provider's key, a payment's signature or anvil's id in the
 /// program's output.
 #[tokio::test(flavor = "multi_thread")]

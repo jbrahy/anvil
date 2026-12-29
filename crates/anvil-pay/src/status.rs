@@ -1,5 +1,5 @@
 //! `anvil-pay status`: what the owner and a monitor want to know. It reads the journal
-//! without its lock and changes nothing, so it works beside a running helper.
+//! without taking it from its owner and changes nothing, so it works beside a running helper.
 
 use crate::chain::{Chain, ChainError};
 use crate::config::{Config, RpcUrl};
@@ -64,6 +64,13 @@ fn stuck(state: &State, now: u64) -> bool {
         lowest.sent.len() > 1 || waited >= REPLACE_AFTER.as_secs()
     });
     expired || slow
+}
+
+/// Whether a helper holds the journal, and so follows what is open. Asked by a shared lock,
+/// let go at once.
+fn followed(dir: &Path) -> bool {
+    let lock = fs::File::open(dir.join("lock"));
+    lock.is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// Payments collected today (UTC), counted in the newest journal file: the state forgets
@@ -158,11 +165,17 @@ fn report(path: &Path) -> Result<bool, String> {
         }
     }
     println!("payments today: {paid}");
+    let spent = state.spent_today(now);
     println!(
         "gas today: {} ETH of {} ETH",
-        eth(state.spent_today(now)),
+        eth(spent),
         eth(config.max_gas_per_day)
     );
+    // What the next payment may cost is not known here, so its cap stands for it.
+    if spent.saturating_add(config.max_fee_per_payment) > config.max_gas_per_day {
+        println!("DAILY LIMIT: new payments are refused until midnight UTC, or soon will be");
+        well = false;
+    }
     for (host, seen) in seen {
         match seen {
             Ok(head) => println!("provider {host}: ok, block {head}"),
@@ -172,6 +185,11 @@ fn report(path: &Path) -> Result<bool, String> {
     println!("open payments: {}", state.open().count());
     for payment in state.open() {
         println!("{}", line(payment, now));
+    }
+    println!("not yet final: {}", state.unchecked().count());
+    if state.open().next().is_some() && !followed(&config.state_dir) {
+        println!("NOT FOLLOWED: no running helper holds the journal of these open payments");
+        well = false;
     }
     if stuck(&state, now) {
         println!("STUCK: new payments wait until the lowest open number is taken");
