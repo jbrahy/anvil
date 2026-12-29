@@ -19,7 +19,8 @@ Restart=on-failure
 RestartSec=10
 # 78: something a restart cannot cure (config, key, journal). Read the log.
 RestartPreventExitStatus=78
-# No core dump: a crash would write the gas key to disk.
+# No core file: a crash would write the gas key to disk. A core_pattern handler that ignores
+# this limit (systemd-coredump respects it) can still save one.
 LimitCORE=0
 # The journal, /var/lib/anvil-pay.
 StateDirectory=anvil-pay
